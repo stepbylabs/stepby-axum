@@ -2,7 +2,9 @@
 //! AI 助手运行时配置服务（AI-01，§5.39 设计文档 ai01-02-design-2026-10-06.md）
 //!
 //! **双源语义**：config.toml `[ai]` 段为出厂缺省（startup 快照）；`sys.ai.*`
-//! 六键（sys_config，管理页可改热生效）存在且非空即覆盖。
+//! 热键（sys_config，管理页可改热生效）存在且非空即覆盖：基础六键（enabled/provider/
+//! base_url/api_key/model/allowed_tables）+ R6-Q 配额四键（daily_request_limit/
+//! daily_token_limit/tenant_daily_request_limit/tenant_daily_token_limit）。
 //!
 //! 安全：
 //! - api_key 信封加密存储（`seal_sensitive_value`，enc2: 前缀），读取时
@@ -27,6 +29,11 @@ const KEY_BASE_URL: &str = "sys.ai.base_url";
 const KEY_API_KEY: &str = "sys.ai.api_key";
 const KEY_MODEL: &str = "sys.ai.model";
 const KEY_ALLOWED_TABLES: &str = "sys.ai.allowed_tables";
+/// R6-Q 日配额热键（0 = 不限额；缺失/非法回落 startup 缺省）
+const KEY_DAILY_REQUEST_LIMIT: &str = "sys.ai.daily_request_limit";
+const KEY_DAILY_TOKEN_LIMIT: &str = "sys.ai.daily_token_limit";
+const KEY_TENANT_DAILY_REQUEST_LIMIT: &str = "sys.ai.tenant_daily_request_limit";
+const KEY_TENANT_DAILY_TOKEN_LIMIT: &str = "sys.ai.tenant_daily_token_limit";
 
 pub struct AiConfigService {
     pub db: Arc<sea_orm::DatabaseConnection>,
@@ -48,6 +55,11 @@ pub struct AiConfigMaskedVo {
     pub has_api_key: bool,
     pub model: String,
     pub allowed_tables: Vec<String>,
+    /// R6-Q：日配额生效值（`0` = 不限额）
+    pub daily_request_limit: u64,
+    pub daily_token_limit: u64,
+    pub tenant_daily_request_limit: u64,
+    pub tenant_daily_token_limit: u64,
 }
 
 /// 管理页更新入参（api_key 为 None/空串 = 保留原值）
@@ -68,6 +80,19 @@ pub struct AiConfigUpdateDto {
     pub model: String,
     #[garde(length(max = 2000))]
     pub allowed_tables: Vec<String>,
+    /// R6-Q 日配额（`None` = 兼容旧客户端/草稿测试：不写对应键，保留库内现值）
+    #[garde(skip)]
+    #[serde(default)]
+    pub daily_request_limit: Option<u64>,
+    #[garde(skip)]
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
+    #[garde(skip)]
+    #[serde(default)]
+    pub tenant_daily_request_limit: Option<u64>,
+    #[garde(skip)]
+    #[serde(default)]
+    pub tenant_daily_token_limit: Option<u64>,
 }
 
 impl AiConfigService {
@@ -97,6 +122,21 @@ impl AiConfigService {
         match self.raw(key).await? {
             Some(v) if !v.trim().is_empty() => Ok(v.trim().to_string()),
             _ => Ok(fallback.to_string()),
+        }
+    }
+
+    /// 非负整数热键：缺失/空白回落 startup 缺省；非数字或溢出视为脏值 → WARN 后回落
+    /// startup（不让脏配置把限额意外放宽成"无限"，也不因一处笔误让 AI 整体 500）。
+    async fn effective_u64(&self, key: &str, fallback: u64) -> Result<u64, ServiceError> {
+        match self.raw(key).await? {
+            Some(v) if !v.trim().is_empty() => match v.trim().parse::<u64>() {
+                Ok(n) => Ok(n),
+                Err(_) => {
+                    tracing::warn!(key, "AI 配额配置不是合法非负整数，已回落启动缺省值");
+                    Ok(fallback)
+                }
+            },
+            _ => Ok(fallback),
         }
     }
 
@@ -149,6 +189,24 @@ impl AiConfigService {
             }
             _ => self.startup.api_key.clone(),
         };
+        let daily_request_limit = self
+            .effective_u64(KEY_DAILY_REQUEST_LIMIT, self.startup.daily_request_limit)
+            .await?;
+        let daily_token_limit = self
+            .effective_u64(KEY_DAILY_TOKEN_LIMIT, self.startup.daily_token_limit)
+            .await?;
+        let tenant_daily_request_limit = self
+            .effective_u64(
+                KEY_TENANT_DAILY_REQUEST_LIMIT,
+                self.startup.tenant_daily_request_limit,
+            )
+            .await?;
+        let tenant_daily_token_limit = self
+            .effective_u64(
+                KEY_TENANT_DAILY_TOKEN_LIMIT,
+                self.startup.tenant_daily_token_limit,
+            )
+            .await?;
         Ok(AiConfig {
             enabled,
             provider,
@@ -161,6 +219,10 @@ impl AiConfigService {
             // 与 `ai::gate` 的"闸门上限启动只读"口径保持一致，避免管理端出现改不动的假入口
             max_concurrency: self.startup.max_concurrency,
             allowed_tables,
+            daily_request_limit,
+            daily_token_limit,
+            tenant_daily_request_limit,
+            tenant_daily_token_limit,
             // b404：历史窗口上限同 max_concurrency 口径——无对应热键，恒为启动配置
             //（裁剪发生在写入路径，改热键不影响已部署实例的行为一致性）
             history_max_per_user: self.startup.history_max_per_user,
@@ -185,6 +247,10 @@ impl AiConfigService {
             has_api_key,
             model: effective.model,
             allowed_tables: effective.allowed_tables,
+            daily_request_limit: effective.daily_request_limit,
+            daily_token_limit: effective.daily_token_limit,
+            tenant_daily_request_limit: effective.tenant_daily_request_limit,
+            tenant_daily_token_limit: effective.tenant_daily_token_limit,
         })
     }
 
@@ -250,16 +316,29 @@ impl AiConfigService {
                 .collect::<Vec<_>>()
                 .join(","),
         ));
+        // R6-Q：日配额四项只在客户端显式提交时写入（None = 旧客户端/草稿探活，不改库值）
+        if let Some(v) = dto.daily_request_limit {
+            pairs.push((KEY_DAILY_REQUEST_LIMIT, v.to_string()));
+        }
+        if let Some(v) = dto.daily_token_limit {
+            pairs.push((KEY_DAILY_TOKEN_LIMIT, v.to_string()));
+        }
+        if let Some(v) = dto.tenant_daily_request_limit {
+            pairs.push((KEY_TENANT_DAILY_REQUEST_LIMIT, v.to_string()));
+        }
+        if let Some(v) = dto.tenant_daily_token_limit {
+            pairs.push((KEY_TENANT_DAILY_TOKEN_LIMIT, v.to_string()));
+        }
         let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         self.config_service.set_platform_values(&refs).await?;
         // 热生效：失效 sys_config 缓存（cache-aside 下次读新值）。
-        // 旁路语义：六键已写库，刷新失败不把"保存成功"变成 5xx（b105 收口假成功时拆出的两档）。
+        // 旁路语义：热键已写库，刷新失败不把"保存成功"变成 5xx（b105 收口假成功时拆出的两档）。
         self.config_service
             .refresh_cache_best_effort("ai.config")
             .await;
         tracing::info!(
             operator_manual = true,
-            "AI 助手配置已更新（sys.ai.* 六键，热生效）"
+            "AI 助手配置已更新（sys.ai.* 热键，热生效）"
         );
         Ok(())
     }

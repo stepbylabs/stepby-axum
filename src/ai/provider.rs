@@ -17,6 +17,48 @@ pub struct TokenUsage {
     pub total_tokens: i64,
 }
 
+impl TokenUsage {
+    /// 计费口径的 token 总数：优先 provider 上报的 `total_tokens`，它缺失/为 0 时
+    /// 退回 `prompt_tokens + completion_tokens`（部分兼容端点只填分项不填总计）。
+    pub fn effective_total(&self) -> i64 {
+        if self.total_tokens > 0 {
+            self.total_tokens
+        } else {
+            self.prompt_tokens
+                .max(0)
+                .saturating_add(self.completion_tokens.max(0))
+        }
+    }
+}
+
+/// 无 `usage` 回报时的保守 token 估算（R6-Q「token 估算/实耗」的估算侧）。
+///
+/// 规则刻意不引入分词依赖：CJK 字符按 1 token/字，其余非空白字符按 4 字符/token
+/// 向上取整。中文场景不会明显低估，英文略偏保守；仅用于 provider 未上报 `usage`
+/// 时的配额扣减与可观测兜底，不替代供应商账单口径。
+pub fn estimate_tokens(text: &str) -> i64 {
+    let mut cjk = 0i64;
+    let mut other = 0i64;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let cp = ch as u32;
+        let is_cjk = (0x2E80..=0x9FFF).contains(&cp)
+            || (0xAC00..=0xD7AF).contains(&cp)
+            || (0xF900..=0xFAFF).contains(&cp)
+            || (0xFF00..=0xFFEF).contains(&cp)
+            || (0x3000..=0x303F).contains(&cp);
+        if is_cjk {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let total = cjk + (other + 3) / 4;
+    if total > 0 { total } else { 0 }
+}
+
 /// 单轮补全结果（文本 + 可选用量）
 #[derive(Debug, Clone)]
 pub struct CompletionResult {

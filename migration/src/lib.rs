@@ -598,6 +598,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261230_000002_mq_menu::Migration),
             Box::new(m20270101_000001_platform_only_mq::Migration),
             Box::new(m20270101_000002_ai_allowed_tables_tighten::Migration),
+            Box::new(m20270101_000003_ai_quota_config_keys::Migration),
         ]
     }
 }

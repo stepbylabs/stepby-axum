@@ -9,6 +9,11 @@ error:
     busy: AI 推理并发已满（同时提问人数过多），请稍后重试
     config_missing: 请先填写 base_url 与 api_key
     allowed_table_invalid: "白名单表名不合法：%{name}（只允许字母、数字与下划线，且不能以数字开头）"
+    quota_user_requests: "今日 AI 提问次数已达上限（%{limit} 次），请在 %{retry_after} 秒后或次日再试"
+    quota_tenant_requests: "当前租户今日 AI 提问次数已达上限（%{limit} 次），请在 %{retry_after} 秒后或次日再试"
+    quota_user_tokens: "今日 AI token 用量已达上限（%{limit} tokens），请在 %{retry_after} 秒后或次日再试"
+    quota_tenant_tokens: "当前租户今日 AI token 用量已达上限（%{limit} tokens），请在 %{retry_after} 秒后或次日再试"
+    quota_unavailable: "AI 配额服务暂不可用，请稍后重试"
   ip:
     xdb_missing: ip2region 库文件不存在，请先在「IP 归属地」页下载或手动放置该文件后重试
     mmdb_missing: GeoLite2 库文件不存在，请先在「IP 归属地」页下载或手动放置该文件后重试

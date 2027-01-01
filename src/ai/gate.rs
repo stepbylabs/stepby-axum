@@ -213,7 +213,10 @@ mod tests {
         // 但那是"碰巧"——一旦有人在这里加一个 item 级 `#[cfg(test)]`，
         // 本判据会静默切掉其后全部生产码（b362/b368/b472 同一坑已踩三次）。
         let prod = crate::common::prod_scan::cut_at_test_attr(&handler);
-        let admits = prod.matches("admit_inference(&state)?").count();
+        // R6-Q：两条入口把 `?` 改为 `match admit_inference(&state)` 以在拒绝分支记录
+        // outcome 指标（rejected_busy）——判据守"每个入口都调用一次闸"这一行为不变式，
+        // 不钉 `?` 的实现形态（`admit_inference(&state)?` 同样包含该子串）。
+        let admits = prod.matches("admit_inference(&state)").count();
         assert_eq!(
             admits, 2,
             "chat 与 replay 两条入口应各调用一次 admit_inference，实际 {admits} 次"

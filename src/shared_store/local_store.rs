@@ -570,6 +570,21 @@ impl SharedStore for LocalStore {
         ))
     }
 
+    /// 原子增量累加 + 首次 TTL（R6-Q AI 日配额；语义见 trait `add_with_ttl`）。
+    async fn add_with_ttl(&self, key: &str, delta: i64, ttl_secs: u64) -> Result<i64, StoreError> {
+        const MAX_RETRY: usize = 3;
+        for _ in 0..MAX_RETRY {
+            match self.try_add_once(key, delta, ttl_secs).await {
+                Ok(n) => return Ok(n),
+                Err(IncrErr::UniqueConflict) => continue,
+                Err(IncrErr::Failed(e)) => return Err(e),
+            }
+        }
+        Err(StoreError::Backend(
+            "add_with_ttl 并发冲突重试耗尽".to_string(),
+        ))
+    }
+
     /// 剩余存活秒数。过期行按"键不存在"处理并惰性删除，与 `get` **同一判定口径**
     /// （两处不同源会出现"get 说没有、ttl 说还剩 5 秒"的自相矛盾响应）。
     async fn ttl(&self, key: &str) -> Result<Option<i64>, StoreError> {
@@ -1242,6 +1257,96 @@ impl LocalStore {
             "incr_with_ttl：键 {key} 连续 CAS 竞争未收敛（并发改写过热）"
         ))))
     }
+
+    /// `add_with_ttl` 单次尝试：与 [`Self::try_incr_once`] 同一 CAS 防线，只是增量为
+    /// 调用方给定的 `delta`（且支持负增量回滚与 0 读取）。
+    async fn try_add_once(&self, key: &str, delta: i64, ttl_secs: u64) -> Result<i64, IncrErr> {
+        let failed = |e: DbErr| IncrErr::Failed(StoreError::backend(&e));
+        let now = now_secs();
+        for _ in 0..4u32 {
+            let txn = self.db.begin().await.map_err(failed)?;
+            let row = txn
+                .query_one_raw(self.stmt(
+                    "SELECT kv_value, expire_at FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
+                ))
+                .await
+                .map_err(failed)?;
+            if let Some(r) = row {
+                let val: String = r.try_get::<String>("", "kv_value").map_err(failed)?;
+                let exp: Option<i64> = r.try_get::<Option<i64>>("", "expire_at").map_err(failed)?;
+                if !is_expired(exp) {
+                    let cur = val.parse::<i64>().map_err(|_| {
+                        IncrErr::Failed(StoreError::Corrupted(format!(
+                            "add_with_ttl：键 {key} 的值非整数: {val}"
+                        )))
+                    })?;
+                    let new = if delta < 0 {
+                        cur.saturating_add(delta).max(0)
+                    } else {
+                        cur.saturating_add(delta)
+                    };
+                    if delta == 0 {
+                        let _ = txn.rollback().await;
+                        return Ok(cur);
+                    }
+                    let cas = txn
+                        .execute_raw(self.stmt(
+                            "UPDATE sys_shared_kv SET kv_value = ? WHERE kv_key = ? AND kv_value = ?",
+                            vec![
+                                new.to_string().into(),
+                                key.to_owned().into(),
+                                val.clone().into(),
+                            ],
+                        ))
+                        .await;
+                    match cas {
+                        Ok(res) if res.rows_affected() == 1 => {
+                            txn.commit().await.map_err(failed)?;
+                            return Ok(new);
+                        }
+                        Ok(_) => {
+                            let _ = txn.rollback().await;
+                            continue;
+                        }
+                        Err(e) => return Err(failed(e)),
+                    }
+                }
+                // 已过期：等价键已消失 → 删除后按首次写入处理
+                txn.execute_raw(self.stmt(
+                    "DELETE FROM sys_shared_kv WHERE kv_key = ?",
+                    vec![key.to_owned().into()],
+                ))
+                .await
+                .map_err(failed)?;
+            }
+            if delta <= 0 {
+                let _ = txn.rollback().await;
+                return Ok(0);
+            }
+            let exp = now + ttl_secs as i64;
+            match txn
+                .execute_raw(self.stmt(
+                    "INSERT INTO sys_shared_kv (kv_key, kv_value, expire_at) VALUES (?, ?, ?)",
+                    vec![key.to_owned().into(), delta.to_string().into(), exp.into()],
+                ))
+                .await
+            {
+                Ok(_) => {
+                    txn.commit().await.map_err(failed)?;
+                    return Ok(delta);
+                }
+                Err(e) if is_unique_conflict(&e) => {
+                    let _ = txn.rollback().await;
+                    return Err(IncrErr::UniqueConflict);
+                }
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        Err(IncrErr::Failed(StoreError::Backend(format!(
+            "add_with_ttl：键 {key} 连续 CAS 竞争未收敛（并发改写过热）"
+        ))))
+    }
 }
 
 /// incr_with_ttl 单次尝试的错误分类（并发首插竞态可重试）
@@ -1722,6 +1827,36 @@ mod tests {
         let (s, _db, path) = new_store().await;
         for expected in 1..=20i64 {
             assert_eq!(s.incr_with_ttl("cas:seq", 100).await.unwrap(), expected);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// R6-Q：`add_with_ttl` 原子加减（NL2SQL 配额桶用）——首次写入设 TTL、已有值累加、
+    /// 负增量回滚不建键（不存在的键保持 0/None）、减到 0 收敛、零增量不改写。
+    #[tokio::test]
+    async fn add_with_ttl_accumulates_clamps_and_rolls_back() {
+        let (s, _db, path) = new_store().await;
+        // 不存在的键 + 非正增量：返回 0 且不得建键
+        assert_eq!(s.add_with_ttl("ai:q:missing", -5, 60).await.unwrap(), 0);
+        assert_eq!(s.get("ai:q:missing").await.unwrap(), None);
+        assert_eq!(s.add_with_ttl("ai:q:missing", 0, 60).await.unwrap(), 0);
+        assert_eq!(s.get("ai:q:missing").await.unwrap(), None);
+        // 首次正增量建键并设 TTL
+        assert_eq!(s.add_with_ttl("ai:q:u", 2, 60).await.unwrap(), 2);
+        let ttl = s.ttl("ai:q:u").await.unwrap().unwrap_or(0);
+        assert!(ttl > 0 && ttl <= 60, "首次写入必须设置 TTL（实际 {ttl}）");
+        // 再次累加保留既有 TTL（不是续期成新窗口）
+        assert_eq!(s.add_with_ttl("ai:q:u", 3, 600).await.unwrap(), 5);
+        let ttl2 = s.ttl("ai:q:u").await.unwrap().unwrap_or(0);
+        assert!(ttl2 <= 60, "已有键追加不得重置 TTL（实际 {ttl2}）");
+        // 零增量读现值不改写；负增量回滚到 0；继续回滚仍为 0
+        assert_eq!(s.add_with_ttl("ai:q:u", 0, 60).await.unwrap(), 5);
+        assert_eq!(s.add_with_ttl("ai:q:u", -2, 60).await.unwrap(), 3);
+        assert_eq!(s.add_with_ttl("ai:q:u", -100, 60).await.unwrap(), 0);
+        assert_eq!(s.add_with_ttl("ai:q:u", -1, 60).await.unwrap(), 0);
+        // 串行精确收敛（与 incr_with_ttl 同类的 CAS 重试活性）
+        for expected in (2..=22i64).step_by(2) {
+            assert_eq!(s.add_with_ttl("ai:q:seq", 2, 100).await.unwrap(), expected);
         }
         let _ = std::fs::remove_file(path);
     }

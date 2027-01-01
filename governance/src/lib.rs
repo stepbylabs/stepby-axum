@@ -374,9 +374,14 @@ pub const CONFIGS: &[Item] = &[
     cfg("sys.ai.allowed_tables", Coverage::Locked),
     cfg("sys.ai.api_key", Coverage::Locked),
     cfg("sys.ai.base_url", Coverage::Locked),
+    // R6-Q 日配额四键：0/空 = 不限额/跟随 config.toml 出厂缺省；平台锁定，管理页热生效
+    cfg("sys.ai.daily_request_limit", Coverage::Locked),
+    cfg("sys.ai.daily_token_limit", Coverage::Locked),
     cfg("sys.ai.enabled", Coverage::Locked),
     cfg("sys.ai.model", Coverage::Locked),
     cfg("sys.ai.provider", Coverage::Locked),
+    cfg("sys.ai.tenant_daily_request_limit", Coverage::Locked),
+    cfg("sys.ai.tenant_daily_token_limit", Coverage::Locked),
     // ---- sys.audit.*（平台锁定：审计告警阈值）----
     cfg("sys.audit.alarm.fail_rate_threshold", Coverage::Locked),
     cfg("sys.audit.alarm.fail_threshold", Coverage::Locked),
@@ -484,9 +489,29 @@ pub const CONFIG_DEFAULTS: &[(&str, &str, &str)] = &[
         "AI base_url",
         "https://api.openai.com/v1",
     ),
+    (
+        "sys.ai.daily_request_limit",
+        "AI 每用户每日请求上限（0=不限额）",
+        "",
+    ),
+    (
+        "sys.ai.daily_token_limit",
+        "AI 每用户每日 token 上限（0=不限额）",
+        "",
+    ),
     ("sys.ai.enabled", "AI 助手总开关", "false"),
     ("sys.ai.model", "AI 模型名", "gpt-4o-mini"),
     ("sys.ai.provider", "AI LLM 提供方", "openai"),
+    (
+        "sys.ai.tenant_daily_request_limit",
+        "AI 每租户每日请求上限（0=不限额）",
+        "",
+    ),
+    (
+        "sys.ai.tenant_daily_token_limit",
+        "AI 每租户每日 token 上限（0=不限额）",
+        "",
+    ),
     (
         "sys.audit.alarm.fail_rate_threshold",
         "异常操作告警-失败率阈值(%)",

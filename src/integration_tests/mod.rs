@@ -20,6 +20,7 @@
 
 mod ai_config;
 mod ai_history_http;
+mod ai_quota_http;
 mod ak_sign;
 mod auth;
 mod batch_delete_semantics;
@@ -539,6 +540,16 @@ async fn build_isolated_state_with(
     ))
     .await
     .expect("钳制 sys.ai.* 配置失败");
+    // R6-Q：四个日配额热键是数值型（0 = 不限额），不能被上面的布尔复位写成 'false'
+    //（那会让读取侧判脏值并反复 WARN）；测试基线一律显式复位为 0。
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "UPDATE sys_config SET config_value='0' WHERE config_key IN ( \
+         'sys.ai.daily_request_limit','sys.ai.daily_token_limit', \
+         'sys.ai.tenant_daily_request_limit','sys.ai.tenant_daily_token_limit')",
+    ))
+    .await
+    .expect("钳制 sys.ai.* 配额配置失败");
     // 放大全局限流默认容量：并行测试共享全局内存令牌桶，默认 100/10s 易触发 429
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,

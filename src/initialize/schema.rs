@@ -97,6 +97,10 @@ pub(crate) async fn ensure_shared_store_tables(db: &DatabaseConnection) -> anyho
     // 与 m20261006_000001 迁移同源（pub fn 单一事实源）；存量库启动不跑 Migrator 时由本段兜底。
     migration::migrations::m20261006_000001_ai_config_and_history::init_ai_config_and_history(db)
         .await?;
+    // 批 699（R6-Q）：NL2SQL 日配额四热键种子兜底（默认空串跟随 config.toml [ai]），
+    // 与迁移 m20270101_000003 共用 `seed_ai_quota_config_keys`（单一事实源；幂等不覆盖已改值）。
+    migration::migrations::m20270101_000003_ai_quota_config_keys::seed_ai_quota_config_keys(db)
+        .await?;
     // 批 698（R6-S1）：存量库 `sys.ai.allowed_tables` 旧默认（含 sys_config/sys_tenant）
     // 收紧为新 10 表默认——只精确匹配旧默认值，管理员自定义值不动；与迁移
     // m20270101_000002 共用 `tighten_ai_allowed_tables_default`（单一事实源）。

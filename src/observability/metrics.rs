@@ -22,6 +22,11 @@ use crate::common::tenant::{TenantGateChannel, TenantGateDecision, TenantGateRea
 /// 直方图采样桶边界（秒）。默认 `[5ms,10,25,50,100,250,500,1000ms]`。
 pub const DURATION_BUCKETS_S: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0];
 
+/// R6-Q：AI 请求（含上游 LLM 调用）耗时直方图桶。全局 DURATION_BUCKETS_S 上限 1s，
+/// 对 LLM 推理（常 2–30s）会把几乎所有样本堆进 `+Inf`，无法分辨慢在哪一档；
+/// 这里按秒级到分钟级重新分桶。
+const AI_DURATION_BUCKETS_S: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+
 /// Web Vitals 直方图采样桶边界（秒）。边界对齐 perf-budget.json 运行时预算：
 /// FCP ≤ 1.8s、LCP ≤ 2.5s（prometheus histogram_quantile(0.95) 可直接与预算比对）。
 pub const VITAL_BUCKETS_S: &[f64] = &[0.1, 0.25, 0.5, 1.0, 1.8, 2.5, 4.0, 8.0];
@@ -158,6 +163,12 @@ pub struct MetricsRegistry {
     ak_failures: RwLock<HashMap<String, u64>>,
     /// AK 开放 API 耗时直方图（path → 系列，桶边界复用 DURATION_BUCKETS_S）
     ak_durations: RwLock<HashMap<String, DurationSeries>>,
+    /// R6-Q：AI 助手请求计数（endpoint, outcome）→ 次数（固定枚举，避免租户/用户高基数）
+    ai_counters: RwLock<HashMap<(String, String), u64>>,
+    /// R6-Q：AI token 计数（kind ∈ prompt/completion/total/estimated）→ token 数
+    ai_tokens: RwLock<HashMap<String, u64>>,
+    /// R6-Q：AI 请求耗时直方图（endpoint → 系列，桶边界用 AI_DURATION_BUCKETS_S 秒级分桶）
+    ai_durations: RwLock<HashMap<String, DurationSeries>>,
     /// 批七十四 B6：凭据校验计数（algorithm, outcome）→ 次数。
     /// algorithm：`argon2id` / `md5-legacy` / `unknown`（空哈希或哈希串不可解析）；
     /// outcome：`ok` / `mismatch` / `empty_hash` / `malformed_hash`。
@@ -301,6 +312,9 @@ impl Default for MetricsRegistry {
             ak_counters: RwLock::new(HashMap::new()),
             ak_failures: RwLock::new(HashMap::new()),
             ak_durations: RwLock::new(HashMap::new()),
+            ai_counters: RwLock::new(HashMap::new()),
+            ai_tokens: RwLock::new(HashMap::new()),
+            ai_durations: RwLock::new(HashMap::new()),
             credential_counters: RwLock::new(HashMap::new()),
             credential_durations: RwLock::new(HashMap::new()),
             job_counters: RwLock::new(HashMap::new()),
@@ -1075,6 +1089,171 @@ impl MetricsRegistry {
         }
     }
 
+    /// R6-Q：AI 助手指标（chat/replay 每次请求记录一次结局 + 耗时）
+    ///
+    /// - 请求量/失败率：`stepby_ai_requests_total{endpoint,outcome}`（outcome 固定枚举：
+    ///   success / failed / rejected_disabled / rejected_pat / rejected_capability /
+    ///   rejected_busy / rejected_quota_requests / rejected_quota_tokens /
+    ///   rejected_quota_unavailable；非枚举值折叠为 other，防止高基数标签）
+    /// - 耗时：`stepby_ai_request_duration_seconds{endpoint}` 直方图（桶用 AI_DURATION_BUCKETS_S 秒级档）
+    pub fn record_ai_request(&self, endpoint: &str, outcome: &str, duration_secs: f64) {
+        let endpoint = match endpoint {
+            "chat" => "chat",
+            "replay" => "replay",
+            _ => "other",
+        };
+        let outcome = match outcome {
+            "success"
+            | "failed"
+            | "rejected_disabled"
+            | "rejected_pat"
+            | "rejected_capability"
+            | "rejected_busy"
+            | "rejected_quota_requests"
+            | "rejected_quota_tokens"
+            | "rejected_quota_unavailable" => outcome,
+            _ => "other",
+        };
+        {
+            let mut counters = match self.ai_counters.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *counters
+                .entry((endpoint.to_string(), outcome.to_string()))
+                .or_insert(0) += 1;
+        }
+        let duration_secs = if duration_secs.is_finite() && duration_secs >= 0.0 {
+            duration_secs
+        } else {
+            0.0
+        };
+        let mut durations = match self.ai_durations.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let series = durations
+            .entry(endpoint.to_string())
+            .or_insert_with(|| DurationSeries {
+                count: 0,
+                sum_secs: 0.0,
+                buckets: vec![0; AI_DURATION_BUCKETS_S.len()],
+            });
+        series.count += 1;
+        series.sum_secs += duration_secs;
+        for (i, bound) in AI_DURATION_BUCKETS_S.iter().enumerate() {
+            if duration_secs <= *bound {
+                series.buckets[i] += 1;
+            }
+        }
+    }
+
+    /// R6-Q：AI token 指标（实耗 p/c/total；provider 未上报时 estimated 记估算扣减量）。
+    /// 负值按 0 处理；`total_tokens` 可传 effective_total（total 缺失时已由调用方退化为 p+c）。
+    pub fn record_ai_tokens(
+        &self,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        total_tokens: i64,
+        estimated_tokens: i64,
+    ) {
+        let mut tokens = match self.ai_tokens.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for (kind, value) in [
+            ("prompt", prompt_tokens),
+            ("completion", completion_tokens),
+            ("total", total_tokens),
+            ("estimated", estimated_tokens),
+        ] {
+            if value > 0 {
+                *tokens.entry(kind.to_string()).or_insert(0) += value as u64;
+            }
+        }
+    }
+
+    /// 渲染 R6-Q AI 指标（Prometheus 文本格式）
+    fn render_ai_prometheus(&self) -> String {
+        let mut s = String::new();
+        s.push_str(
+            "# HELP stepby_ai_requests_total AI 助手请求数（endpoint,outcome；outcome 固定枚举）\n",
+        );
+        s.push_str("# TYPE stepby_ai_requests_total counter\n");
+        let counters = match self.ai_counters.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut req_keys: Vec<(&(String, String), u64)> =
+            counters.iter().map(|(k, v)| (k, *v)).collect();
+        req_keys.sort();
+        for ((endpoint, outcome), c) in &req_keys {
+            s.push_str(&format!(
+                "stepby_ai_requests_total{{endpoint=\"{}\",outcome=\"{}\"}} {}\n",
+                escape_label(endpoint),
+                escape_label(outcome),
+                c
+            ));
+        }
+        drop(counters);
+
+        s.push_str(
+            "# HELP stepby_ai_tokens_total AI 助手 token 数（kind=prompt/completion/total/estimated）\n",
+        );
+        s.push_str("# TYPE stepby_ai_tokens_total counter\n");
+        let tokens = match self.ai_tokens.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut kinds = ["prompt", "completion", "total", "estimated"];
+        for kind in kinds.iter_mut() {
+            let value = tokens.get(*kind).copied().unwrap_or(0);
+            s.push_str(&format!(
+                "stepby_ai_tokens_total{{kind=\"{}\"}} {}\n",
+                kind, value
+            ));
+        }
+        drop(tokens);
+
+        s.push_str(
+            "# HELP stepby_ai_request_duration_seconds AI 助手请求耗时（秒；含被拒绝请求的入口耗时）\n",
+        );
+        s.push_str("# TYPE stepby_ai_request_duration_seconds histogram\n");
+        let durations = match self.ai_durations.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut eps: Vec<(&String, &DurationSeries)> = durations.iter().collect();
+        eps.sort_by(|a, b| a.0.cmp(b.0));
+        for (endpoint, series) in eps {
+            for (i, bound) in AI_DURATION_BUCKETS_S.iter().enumerate() {
+                let count: u64 = series.buckets.get(i).copied().unwrap_or(0);
+                s.push_str(&format!(
+                    "stepby_ai_request_duration_seconds_bucket{{endpoint=\"{}\",le=\"{}\"}} {}\n",
+                    escape_label(endpoint),
+                    bound,
+                    count
+                ));
+            }
+            s.push_str(&format!(
+                "stepby_ai_request_duration_seconds_bucket{{endpoint=\"{}\",le=\"+Inf\"}} {}\n",
+                escape_label(endpoint),
+                series.count
+            ));
+            s.push_str(&format!(
+                "stepby_ai_request_duration_seconds_sum{{endpoint=\"{}\"}} {}\n",
+                escape_label(endpoint),
+                series.sum_secs
+            ));
+            s.push_str(&format!(
+                "stepby_ai_request_duration_seconds_count{{endpoint=\"{}\"}} {}\n",
+                escape_label(endpoint),
+                series.count
+            ));
+        }
+        s
+    }
+
     /// 渲染 AK 开放 API 指标（Prometheus 文本格式）
     fn render_ak_prometheus(&self) -> String {
         let mut s = String::new();
@@ -1590,6 +1769,8 @@ impl MetricsRegistry {
         // AK 开放 API：请求总量 / 验签失败 / 耗时直方图
         s.push_str(&self.render_credential_prometheus());
         s.push_str(&self.render_ak_prometheus());
+        // R6-Q：AI 助手请求/token/耗时指标（配额超限与失败率告警数据源）
+        s.push_str(&self.render_ai_prometheus());
         // FCP-010：Web Vitals（前端性能退化告警数据源）
         s.push_str(&self.render_vitals_prometheus());
         // G-09：定时任务执行计数 / 耗时直方图
@@ -2136,5 +2317,52 @@ mod tests {
         assert!(text.contains("stepby_alertmanager_webhook_events_total{outcome=\"accepted\"} 2"));
         assert!(text.contains("stepby_alertmanager_webhook_events_total{outcome=\"other\"} 1"));
         assert!(!text.contains("team-secret"));
+    }
+
+    /// R6-Q：AI 指标必须带固定枚举标签（高基数值折叠 other），并暴露请求/token/耗时三族。
+    #[test]
+    fn ai_metrics_render_requests_tokens_and_ai_latency_buckets() {
+        let reg = MetricsRegistry::default();
+        reg.record_ai_request("chat", "success", 3.2);
+        reg.record_ai_request("chat", "success", 0.4);
+        reg.record_ai_request("chat", "failed", 1.5);
+        reg.record_ai_request("replay", "rejected_quota_requests", 0.01);
+        // 高基数值（租户/用户标识或未知 outcome）必须折叠为 other
+        reg.record_ai_request("tenant-42-user-99", "leak=secret", 0.1);
+        reg.record_ai_tokens(100, 50, 150, 0);
+        reg.record_ai_tokens(-1, 0, 0, 25);
+
+        let text = reg.render_prometheus();
+        assert!(text.contains("# HELP stepby_ai_requests_total"));
+        assert!(text.contains("stepby_ai_requests_total{endpoint=\"chat\",outcome=\"success\"} 2"));
+        assert!(text.contains("stepby_ai_requests_total{endpoint=\"chat\",outcome=\"failed\"} 1"));
+        assert!(text.contains(
+            "stepby_ai_requests_total{endpoint=\"replay\",outcome=\"rejected_quota_requests\"} 1"
+        ));
+        assert!(text.contains("stepby_ai_requests_total{endpoint=\"other\",outcome=\"other\"} 1"));
+        assert!(!text.contains("tenant-42-user-99"));
+        assert!(!text.contains("leak=secret"));
+
+        assert!(text.contains("stepby_ai_tokens_total{kind=\"prompt\"} 100"));
+        assert!(text.contains("stepby_ai_tokens_total{kind=\"completion\"} 50"));
+        assert!(text.contains("stepby_ai_tokens_total{kind=\"total\"} 150"));
+        assert!(text.contains("stepby_ai_tokens_total{kind=\"estimated\"} 25"));
+
+        // 3.2s 样本应落在 5.0 桶（AI 专用秒级桶，而非全局 1s 上限的 +Inf）
+        assert!(text.contains("# TYPE stepby_ai_request_duration_seconds histogram"));
+        assert!(
+            text.contains(
+                "stepby_ai_request_duration_seconds_bucket{endpoint=\"chat\",le=\"2.5\"} 2"
+            )
+        );
+        assert!(
+            text.contains(
+                "stepby_ai_request_duration_seconds_bucket{endpoint=\"chat\",le=\"5\"} 3"
+            )
+        );
+        assert!(text.contains(
+            "stepby_ai_request_duration_seconds_bucket{endpoint=\"chat\",le=\"+Inf\"} 3"
+        ));
+        assert!(text.contains("stepby_ai_request_duration_seconds_count{endpoint=\"chat\"} 3"));
     }
 }

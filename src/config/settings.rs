@@ -5891,6 +5891,22 @@ pub struct AiConfig {
     /// 允许查询的表白名单（AI 生成 SQL 只能触及这些表；超出即拒绝）
     #[serde(default = "default_ai_allowed_tables")]
     pub allowed_tables: Vec<String>,
+    /// 每用户每日 AI 请求上限（R6-Q；`0` = 不限额，缺省 = 现状）。
+    /// `sys.ai.daily_request_limit` 热覆盖；按本地自然日分桶，跨日自动重置。
+    #[serde(default)]
+    pub daily_request_limit: u64,
+    /// 每用户每日 token 上限（R6-Q；`0` = 不限额，缺省 = 现状）。
+    /// `sys.ai.daily_token_limit` 热覆盖；实耗 total_tokens，缺省时按字符保守估算。
+    #[serde(default)]
+    pub daily_token_limit: u64,
+    /// 每租户每日 AI 请求上限（R6-Q；`0` = 不限额，缺省 = 现状）。
+    /// `sys.ai.tenant_daily_request_limit` 热覆盖；同租户用户共用租户桶。
+    #[serde(default)]
+    pub tenant_daily_request_limit: u64,
+    /// 每租户每日 token 上限（R6-Q；`0` = 不限额，缺省 = 现状）。
+    /// `sys.ai.tenant_daily_token_limit` 热覆盖。
+    #[serde(default)]
+    pub tenant_daily_token_limit: u64,
     /// 每用户 AI 历史滑动窗口上限（b404，条数）。
     ///
     /// `ai_chat_history` 此前**无任何运行期清理**（只有用户自删与删除用户 purge）——
@@ -5957,6 +5973,10 @@ impl Default for AiConfig {
             timeout_secs: default_ai_timeout_secs(),
             max_concurrency: crate::ai::gate::DEFAULT_MAX_CONCURRENCY,
             allowed_tables: default_ai_allowed_tables(),
+            daily_request_limit: 0,
+            daily_token_limit: 0,
+            tenant_daily_request_limit: 0,
+            tenant_daily_token_limit: 0,
             history_max_per_user: default_ai_history_max_per_user(),
         }
     }

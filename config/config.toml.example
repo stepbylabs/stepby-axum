@@ -1148,8 +1148,10 @@ max_message_bytes = 8192         # 单条 syslog 报文最大字节数（1024..=
 # api_key 生产环境建议 AI_API_KEY 环境变量注入；provider 为 OpenAI 兼容协议
 # （OpenAI / DeepSeek / 通义千问 / Ollama(/v1) / vLLM 均可）。
 [ai]
-# ⚠ §5.35：本段为出厂缺省；应用启动后 sys.ai.* 六键（管理页可改，热生效）存在即覆盖本段——
-# 修改 LLM 接入请走 系统管理 > AI 助手配置 管理页，改本文件不会生效。
+# ⚠ §5.35：本段为出厂缺省；应用启动后 sys.ai.* 热键（管理页可改，热生效）存在即覆盖本段——
+# 基础六键（enabled/provider/base_url/api_key/model/allowed_tables）+ R6-Q 配额四键
+# （daily_request_limit/daily_token_limit/tenant_daily_request_limit/tenant_daily_token_limit）。
+# 修改 LLM 接入与配额请走 系统管理 > AI 助手配置 管理页，改本文件不会生效。
 
 enabled = false
 provider = "openai"
@@ -1177,6 +1179,17 @@ history_max_per_user = 500
 # 含 del_flag 的表自动过滤软删行（COALESCE(alias.del_flag,'0')='0'）；
 # 查询自动叠加当前用户的角色 data_scope（sys_user/sys_dept/sys_role）与 sys_data_rule 行级规则。
 allowed_tables = ["sys_user", "sys_dept", "sys_role", "sys_post", "sys_dict_type", "sys_dict_data", "sys_notice", "sys_job", "sys_logininfor", "sys_oper_log"]
+# R6-Q 日配额（热生效，sys.ai.* 四键覆盖；0 = 不限额 = 缺省/现状，按本地自然日重置）：
+# - daily_request_limit / daily_token_limit：按「租户 + 用户」维度限制每用户每日请求数/token 数；
+# - tenant_daily_request_limit / tenant_daily_token_limit：按租户聚合限制每日请求数/token 数（同租户用户共用）；
+# - 超限返回 429（可读文案 + Retry-After 到次日零点秒数），共享态故障 fail-closed 503；
+# - token 口径优先 provider 上报的 total_tokens（缺省分项相加），未上报时按字符保守估算；
+# - 推荐生产建议（按模型成本自调）：daily_request_limit = 100、daily_token_limit = 200000、
+#   tenant_daily_request_limit = 2000、tenant_daily_token_limit = 4000000；缺省全 0 保持原行为。
+daily_request_limit = 0
+daily_token_limit = 0
+tenant_daily_request_limit = 0
+tenant_daily_token_limit = 0
 # ⚠ 表名必须是合法 SQL 标识符（字母/下划线开头，只含字母、数字、下划线）：
 #   它们会进入 `PRAGMA table_info(...)` 等无法参数化的位置。非法条目在读取时被忽略
 #   并打 WARN（收窄可查询面），管理页保存时直接 400（不留半应用配置）。

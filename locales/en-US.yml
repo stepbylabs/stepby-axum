@@ -9,6 +9,11 @@ error:
     busy: AI inference is at capacity (too many concurrent questions). Please retry shortly
     config_missing: base_url and api_key are required
     allowed_table_invalid: "Invalid allowlisted table name: %{name} (letters, digits and underscores only; must not start with a digit)"
+    quota_user_requests: "Daily AI request limit reached for your account (%{limit} requests). Retry in %{retry_after}s or tomorrow"
+    quota_tenant_requests: "Daily AI request limit reached for this tenant (%{limit} requests). Retry in %{retry_after}s or tomorrow"
+    quota_user_tokens: "Daily AI token limit reached for your account (%{limit} tokens). Retry in %{retry_after}s or tomorrow"
+    quota_tenant_tokens: "Daily AI token limit reached for this tenant (%{limit} tokens). Retry in %{retry_after}s or tomorrow"
+    quota_unavailable: "AI quota service is temporarily unavailable. Please retry later"
   ip:
     xdb_missing: ip2region database file not found. Download it from the IP Location page or place the file manually, then retry
     mmdb_missing: GeoLite2 database file not found. Download it from the IP Location page or place the file manually, then retry

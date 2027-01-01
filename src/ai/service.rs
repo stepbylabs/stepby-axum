@@ -127,6 +127,9 @@ pub struct AiChatOutcome {
     pub answer: String,
     /// §5.57 token 用量观测（provider 未上报时为 None）
     pub token_usage: Option<crate::ai::provider::TokenUsage>,
+    /// R6-Q 配额计费 token 数：provider 上报的 effective_total，未上报时为按字符的
+    /// 保守估算（prompt=system_prompt+question、completion=answer）。重放不调 LLM 恒 0。
+    pub accounted_tokens: i64,
 }
 
 /// `chat` 失败的携带体（b348）：LLM 已成功调用时，已消耗的 token 用量必须随失败
@@ -136,6 +139,22 @@ pub struct AiChatFailure {
     pub error: anyhow::Error,
     /// LLM 已返回（计费已发生）时的用量；LLM 未调用/调用失败为 None
     pub token_usage: Option<crate::ai::provider::TokenUsage>,
+    /// R6-Q 配额扣减口径（同 [`AiChatOutcome::accounted_tokens`]；LLM 调用前失败为 0）
+    pub accounted_tokens: i64,
+}
+
+/// R6-Q：管理端历史页用量统计聚合（与列表同一租户范围谓词）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiHistoryUsageSummary {
+    pub total_requests: i64,
+    pub success_requests: i64,
+    pub failed_requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub avg_duration_ms: f64,
+    pub today_requests: i64,
+    pub today_tokens: i64,
 }
 
 pub struct AiService {
@@ -757,13 +776,27 @@ impl AiService {
             let system_prompt = Self::system_prompt(&schema, caller_tid);
             // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
             let completion = self.provider().complete_detailed(&system_prompt, q).await?;
-            Ok::<_, anyhow::Error>((schema, completion.text, completion.usage))
+            Ok::<_, anyhow::Error>((schema, completion.text, completion.usage, system_prompt))
         };
         // LLM 之前/调用本身的失败：无用量可带（None 即如实）
-        let (schema, answer, token_usage) = pre_llm.await.map_err(|error| AiChatFailure {
-            error,
-            token_usage: None,
-        })?;
+        let (schema, answer, token_usage, system_prompt) =
+            pre_llm.await.map_err(|error| AiChatFailure {
+                error,
+                token_usage: None,
+                accounted_tokens: 0,
+            })?;
+        // R6-Q：配额扣减口径——provider 上报了正数用量按实耗，否则用保守字符估算
+        // （估算覆盖 system_prompt + 用户问题 + 回答，仅影响配额/指标，不改响应里的 token_usage）。
+        let actual_total = token_usage
+            .as_ref()
+            .map(crate::ai::provider::TokenUsage::effective_total)
+            .filter(|n| *n > 0);
+        let accounted_tokens = actual_total.unwrap_or_else(|| {
+            let prompt_tokens = crate::ai::provider::estimate_tokens(&system_prompt)
+                .saturating_add(crate::ai::provider::estimate_tokens(question.trim()));
+            let completion_tokens = crate::ai::provider::estimate_tokens(&answer);
+            prompt_tokens.saturating_add(completion_tokens)
+        });
         // LLM 已成功（计费已发生）：此后的失败把 usage 带出去（见 AiChatFailure 文档）
         let post_llm = async {
             let raw_sql = Self::extract_sql(&answer)
@@ -783,11 +816,14 @@ impl AiService {
                 rows,
                 answer: answer.clone(),
                 token_usage,
+                accounted_tokens,
             })
         };
-        post_llm
-            .await
-            .map_err(|error| AiChatFailure { error, token_usage })
+        post_llm.await.map_err(|error| AiChatFailure {
+            error,
+            token_usage,
+            accounted_tokens,
+        })
     }
 
     // ==================== AI-02：查询历史持久化（§5.39/§5.41） ====================
@@ -841,6 +877,7 @@ impl AiService {
             answer: format!("重放自历史 #{history_id}：{question}"),
             // 重放不调用 LLM——无用量数据
             token_usage: None,
+            accounted_tokens: 0,
         })
     }
 
@@ -984,15 +1021,7 @@ impl AiService {
         size: u64,
     ) -> Result<(Vec<serde_json::Value>, i64), anyhow::Error> {
         let backend = self.db.get_database_backend();
-        // 平台（tid=0）：tenant_filter 有值查单租户，无值跨全量；租户管理员：强制本租户
-        let (where_sql, binds): (String, Vec<sea_orm::Value>) = if caller_tid == 0 {
-            match tenant_filter {
-                Some(t) => ("WHERE tenant_id = ?".into(), vec![t.into()]),
-                None => (String::new(), vec![]),
-            }
-        } else {
-            ("WHERE tenant_id = ?".into(), vec![caller_tid.into()])
-        };
+        let (where_sql, binds) = Self::admin_history_scope(caller_tid, tenant_filter);
         let total_row = self
             .db
             .query_one_raw(crate::common::sql_dialect::stmt(
@@ -1022,6 +1051,102 @@ impl AiService {
             .await?;
         let items = rows.iter().map(|r| history_item(r, true)).collect();
         Ok((items, total))
+    }
+
+    /// 管理/平台视图的**租户范围谓词唯一来源**（列表、导出、用量聚合共用）：
+    /// 平台（tid=0）可跨租户或按 `tenant_filter` 单租户；租户管理员强制本租户
+    /// （即使传入其他 `tenant_filter` 也忽略，防横向越权）。
+    fn admin_history_scope(
+        caller_tid: i64,
+        tenant_filter: Option<i64>,
+    ) -> (String, Vec<sea_orm::Value>) {
+        if caller_tid == 0 {
+            match tenant_filter {
+                Some(t) => ("WHERE tenant_id = ?".into(), vec![t.into()]),
+                None => (String::new(), vec![]),
+            }
+        } else {
+            ("WHERE tenant_id = ?".into(), vec![caller_tid.into()])
+        }
+    }
+
+    /// R6-Q：管理端历史页用量统计聚合（与列表同一租户范围谓词 `admin_history_scope`）。
+    ///
+    /// - 累计：总请求、成功数、失败数、prompt/completion/total tokens、平均耗时；
+    /// - 今日：按本地自然日零点（`local_day_start_utc`）起算的请求数与 tokens。
+    ///
+    /// 聚合在 SQL 侧完成（不拉行到内存）；SUM 结果按方言 CAST 成整数，避免 MySQL DECIMAL
+    /// 解码成 `i64` 失败或 PG NUMERIC 类型不匹配。`success='1'` 是生产列的唯一真值口径。
+    pub async fn admin_history_usage(
+        &self,
+        caller_tid: i64,
+        tenant_filter: Option<i64>,
+    ) -> Result<AiHistoryUsageSummary, anyhow::Error> {
+        let backend = self.db.get_database_backend();
+        let (where_sql, mut binds) = Self::admin_history_scope(caller_tid, tenant_filter);
+        let today_start =
+            crate::common::datetime::local_day_start_utc(crate::common::datetime::today_local())
+                .unwrap_or_else(crate::common::datetime::now_naive);
+        let cast = |expr: &str| -> String {
+            match backend {
+                DbBackend::Sqlite => format!("CAST({expr} AS INTEGER)"),
+                DbBackend::Postgres => format!("CAST({expr} AS BIGINT)"),
+                DbBackend::MySql => format!("CAST({expr} AS SIGNED)"),
+                _ => format!("CAST({expr} AS INTEGER)"),
+            }
+        };
+        let sum_success = cast("COALESCE(SUM(CASE WHEN success = '1' THEN 1 ELSE 0 END), 0)");
+        let sum_prompt = cast("COALESCE(SUM(prompt_tokens), 0)");
+        let sum_completion = cast("COALESCE(SUM(completion_tokens), 0)");
+        let sum_total = cast("COALESCE(SUM(total_tokens), 0)");
+        let sum_duration = cast("COALESCE(SUM(duration_ms), 0)");
+        let sum_today_requests =
+            cast("COALESCE(SUM(CASE WHEN create_time >= ? THEN 1 ELSE 0 END), 0)");
+        let sum_today_tokens =
+            cast("COALESCE(SUM(CASE WHEN create_time >= ? THEN total_tokens ELSE 0 END), 0)");
+        let sql = format!(
+            "SELECT COUNT(*) AS total_requests, {sum_success} AS success_requests, \
+                    {sum_prompt} AS prompt_tokens, {sum_completion} AS completion_tokens, \
+                    {sum_total} AS total_tokens, {sum_duration} AS total_duration_ms, \
+                    {sum_today_requests} AS today_requests, {sum_today_tokens} AS today_tokens \
+             FROM ai_chat_history {where_sql}"
+        );
+        // 占位符顺序：SELECT 中两个 today_start 在前，WHERE 的租户绑定在后
+        let mut params: Vec<sea_orm::Value> = vec![today_start.into(), today_start.into()];
+        params.append(&mut binds);
+        let row = self
+            .db
+            .query_one_raw(crate::common::sql_dialect::stmt(backend, &sql, params))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("AI 历史用量聚合结果缺失"))?;
+        let get = |col: &str| -> Result<i64, anyhow::Error> {
+            crate::common::raw_cell::required_i64(&row, col)
+                .map_err(|e| anyhow::anyhow!("AI 历史用量聚合列 {col} 读取失败: {e}"))
+        };
+        let total_requests = get("total_requests")?;
+        let success_requests = get("success_requests")?.clamp(0, total_requests.max(0));
+        let prompt_tokens = get("prompt_tokens")?.max(0);
+        let completion_tokens = get("completion_tokens")?.max(0);
+        let total_tokens = get("total_tokens")?.max(0);
+        let total_duration_ms = get("total_duration_ms")?.max(0);
+        let today_requests = get("today_requests")?.max(0);
+        let today_tokens = get("today_tokens")?.max(0);
+        let avg_duration_ms = if total_requests > 0 {
+            total_duration_ms as f64 / total_requests as f64
+        } else {
+            0.0
+        };
+        Ok(AiHistoryUsageSummary {
+            total_requests: total_requests.max(0),
+            success_requests,
+            failed_requests: (total_requests - success_requests).max(0),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            avg_duration_ms,
+            today_requests,
+            today_tokens,
+        })
     }
 
     /// 导出管理/平台视图历史（§5.55 AI-02 结果导出）：
@@ -1416,6 +1541,87 @@ mod tests {
         );
         assert_eq!(AiService::extract_sql("SELECTED_VALUE 不是查询"), None);
         assert_eq!(AiService::extract_sql("这里没有 SQL"), None);
+    }
+
+    /// R6-Q：管理端历史用量聚合必须与列表共用同一租户范围谓词，且今日口径按本地零点切分。
+    #[tokio::test]
+    async fn admin_history_usage_aggregates_and_respects_tenant_scope() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE ai_chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                question TEXT NOT NULL DEFAULT '',
+                sql_text TEXT NOT NULL DEFAULT '',
+                tables_used TEXT NOT NULL DEFAULT '',
+                rows_count INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                success TEXT NOT NULL DEFAULT '1',
+                error_msg TEXT,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                create_time TEXT NOT NULL DEFAULT ''
+            )",
+        )
+        .await
+        .expect("建表");
+        let today_start =
+            crate::common::datetime::local_day_start_utc(crate::common::datetime::today_local())
+                .expect("本地零点");
+        let today_1h = (today_start + chrono::Duration::hours(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let yesterday_1h = (today_start - chrono::Duration::days(1) + chrono::Duration::hours(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        for sql in [
+            format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question, duration_ms, success, prompt_tokens, completion_tokens, total_tokens, create_time) \
+                 VALUES (7, 9, 'today-ok', 100, '1', 10, 5, 15, '{today_1h}')"
+            ),
+            format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question, duration_ms, success, prompt_tokens, completion_tokens, total_tokens, create_time) \
+                 VALUES (7, 10, 'yesterday-failed', 300, '0', 20, 10, 30, '{yesterday_1h}')"
+            ),
+            format!(
+                "INSERT INTO ai_chat_history (tenant_id, user_id, question, duration_ms, success, prompt_tokens, completion_tokens, total_tokens, create_time) \
+                 VALUES (8, 1, 'other-tenant', 1, '1', 600, 399, 999, '{today_1h}')"
+            ),
+        ] {
+            db.execute_unprepared(&sql).await.expect("插入夹具");
+        }
+        let svc = AiService::new(db, AiConfig::default());
+        // 租户管理员（tid=7）即使显式传 tenantFilter=8 也必须被强制收敛到本租户
+        let s7 = svc.admin_history_usage(7, Some(8)).await.expect("租户聚合");
+        assert_eq!(s7.total_requests, 2);
+        assert_eq!(s7.success_requests, 1);
+        assert_eq!(s7.failed_requests, 1);
+        assert_eq!(s7.prompt_tokens, 30);
+        assert_eq!(s7.completion_tokens, 15);
+        assert_eq!(s7.total_tokens, 45);
+        assert!((s7.avg_duration_ms - 200.0).abs() < 1e-9);
+        assert_eq!(
+            (s7.today_requests, s7.today_tokens),
+            (1, 15),
+            "昨日行不得计入今日"
+        );
+
+        // 平台（tid=0）跨全量：3 行、今日 2 行
+        let s0 = svc.admin_history_usage(0, None).await.expect("平台聚合");
+        assert_eq!(s0.total_requests, 3);
+        assert_eq!(s0.success_requests, 2);
+        assert_eq!(s0.total_tokens, 1044);
+        assert_eq!((s0.today_requests, s0.today_tokens), (2, 1014));
+        // 平台按单租户筛选：只看 tenant 8
+        let s8 = svc
+            .admin_history_usage(0, Some(8))
+            .await
+            .expect("平台单租户聚合");
+        assert_eq!((s8.total_requests, s8.total_tokens), (1, 999));
     }
 
     /// 管理视图的 `tenantId` / `userId` 必须取自真实列名 `tenant_id` / `user_id`。

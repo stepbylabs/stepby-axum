@@ -346,6 +346,15 @@ pub trait SharedStore: Send + Sync {
     /// 原子自增（首次自增时设置 TTL；登录失败锁定/IP 限流计数——原 INCR+EXPIRE Lua 语义）
     async fn incr_with_ttl(&self, key: &str, ttl_secs: u64) -> Result<i64, StoreError>;
 
+    /// 原子增量累加（R6-Q AI 日配额：请求数 +1、token 数加实耗/估算值；同时供同键
+    /// 回滚传负 delta）。
+    ///
+    /// 语义与 [`SharedStore::incr_with_ttl`] 对齐：首次写入时设置 TTL，已有键保留原
+    /// TTL；`delta > 0` 时不存在则创建并设 TTL；`delta < 0` 时不存在/已过期返回 0
+    /// 且不创建键，已存在则减到 0 为止；`delta == 0` 为读取当前值（不存在返回 0）。
+    /// local 档同样使用旧值比对 CAS，并发下不丢失累加（对齐 `incr_with_ttl` 的 CAS 防线）。
+    async fn add_with_ttl(&self, key: &str, delta: i64, ttl_secs: u64) -> Result<i64, StoreError>;
+
     /// 剩余存活秒数（`Retry-After` 的事实源；原 INCR+EXPIRE 语义里"TTL 从首次自增起算"）。
     ///
     /// 返回口径（调用方**必须**按"取不到就回落到配置窗口上限"处理，不得因读不到而放行）：

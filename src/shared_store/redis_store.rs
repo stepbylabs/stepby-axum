@@ -63,6 +63,26 @@ end
 return current
 "#;
 
+/// 原子增量累加 + 首次 TTL（R6-Q AI 日配额；语义同 trait `add_with_ttl`）：
+/// 键不存在且 delta<=0 返回 0 不建键；首次正增量设 EXPIRE；已有键保留原 TTL；
+/// 减到负数按 0 收敛并删键（对齐 local 档的归零语义）。
+const ADD_WITH_TTL_SCRIPT: &str = r#"
+local current = redis.call('EXISTS', KEYS[1])
+local delta = tonumber(ARGV[1])
+if current == 0 and delta <= 0 then
+    return 0
+end
+local v = redis.call('INCRBY', KEYS[1], delta)
+if current == 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[2])
+end
+if v < 0 then
+    redis.call('DEL', KEYS[1])
+    return 0
+end
+return v
+"#;
+
 /// 连接计数自减 Lua（原样复制自 `handler/ws_handler.rs:156-162` decr_ws_conn_count）：
 /// DECR → 判断 ≤0 → DEL 单次原子执行，避免并发关闭时的误删/漏删竞态
 const CONN_DECR_SCRIPT: &str = r#"
@@ -407,6 +427,19 @@ impl SharedStore for RedisStore {
         let mut redis = self.conn.clone();
         let n: i64 = redis::Script::new(RATE_LIMIT_SCRIPT)
             .key(key)
+            .arg(ttl_secs)
+            .invoke_async(&mut redis)
+            .await
+            .map_err(|e| StoreError::backend(&e))?;
+        Ok(n)
+    }
+
+    /// 原子增量累加 + 首次 TTL（R6-Q AI 日配额：请求数/token 数 + 回滚）
+    async fn add_with_ttl(&self, key: &str, delta: i64, ttl_secs: u64) -> Result<i64, StoreError> {
+        let mut redis = self.conn.clone();
+        let n: i64 = redis::Script::new(ADD_WITH_TTL_SCRIPT)
+            .key(key)
+            .arg(delta)
             .arg(ttl_secs)
             .invoke_async(&mut redis)
             .await

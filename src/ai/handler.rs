@@ -55,12 +55,47 @@ pub struct AiReplayVo {
     pub row_count: usize,
 }
 
+/// R6-Q：管理端历史页用量统计聚合（与列表同一租户范围）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiHistoryUsageVo {
+    pub total_requests: i64,
+    pub success_requests: i64,
+    pub failed_requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub avg_duration_ms: f64,
+    pub today_requests: i64,
+    pub today_tokens: i64,
+}
+
+impl From<crate::ai::service::AiHistoryUsageSummary> for AiHistoryUsageVo {
+    fn from(s: crate::ai::service::AiHistoryUsageSummary) -> Self {
+        Self {
+            total_requests: s.total_requests,
+            success_requests: s.success_requests,
+            failed_requests: s.failed_requests,
+            prompt_tokens: s.prompt_tokens,
+            completion_tokens: s.completion_tokens,
+            total_tokens: s.total_tokens,
+            avg_duration_ms: s.avg_duration_ms,
+            today_requests: s.today_requests,
+            today_tokens: s.today_tokens,
+        }
+    }
+}
+
 /// AI 历史分页响应数据（items 的单行结构见 `ai::service::history_item`）。
+///
+/// `usage` 仅管理/平台视图返回（个人视图不聚合，保持既有响应形状不变）。
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AiHistoryPageVo {
     pub items: Vec<Value>,
     pub total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AiHistoryUsageVo>,
 }
 
 /// 删除本人 AI 历史结果。
@@ -108,6 +143,134 @@ fn admit_inference(state: &AppState) -> Result<crate::ai::gate::InferencePermit,
     })
 }
 
+/// R6-Q：记录一次 AI 请求结局与耗时（chat/replay 共用，含早退拒绝路径）。
+fn record_ai_request(endpoint: &'static str, outcome: &'static str, started: std::time::Instant) {
+    crate::observability::metrics::MetricsRegistry::global().record_ai_request(
+        endpoint,
+        outcome,
+        started.elapsed().as_secs_f64(),
+    );
+}
+
+/// R6-Q：配额阻断 → 可读 429/503 错误 + 指标 outcome。
+fn quota_block_to_error(block: crate::ai::quota::QuotaBlock) -> (AppError, &'static str) {
+    use crate::ai::quota::{QuotaBlock, QuotaMetric, QuotaScope};
+    match block {
+        QuotaBlock::Unavailable => {
+            tracing::error!("AI 配额共享态不可用，按 fail-closed 拒绝请求（503）");
+            (
+                AppError::new(503, tr!("error.ai.quota_unavailable")),
+                "rejected_quota_unavailable",
+            )
+        }
+        QuotaBlock::Exceeded {
+            metric,
+            scope,
+            limit,
+            retry_after_secs,
+        } => {
+            let outcome = match metric {
+                QuotaMetric::Requests => "rejected_quota_requests",
+                QuotaMetric::Tokens => "rejected_quota_tokens",
+            };
+            let msg = match (metric, scope) {
+                (QuotaMetric::Requests, QuotaScope::User) => tr!(
+                    "error.ai.quota_user_requests",
+                    limit = limit,
+                    retry_after = retry_after_secs
+                ),
+                (QuotaMetric::Requests, QuotaScope::Tenant) => tr!(
+                    "error.ai.quota_tenant_requests",
+                    limit = limit,
+                    retry_after = retry_after_secs
+                ),
+                (QuotaMetric::Tokens, QuotaScope::User) => tr!(
+                    "error.ai.quota_user_tokens",
+                    limit = limit,
+                    retry_after = retry_after_secs
+                ),
+                (QuotaMetric::Tokens, QuotaScope::Tenant) => tr!(
+                    "error.ai.quota_tenant_tokens",
+                    limit = limit,
+                    retry_after = retry_after_secs
+                ),
+            };
+            tracing::warn!(
+                metric = ?metric,
+                scope = ?scope,
+                limit,
+                retry_after_secs,
+                "AI 日配额超限，请求被拒（429）"
+            );
+            (
+                AppError::new(429, msg).with_retry_after(retry_after_secs),
+                outcome,
+            )
+        }
+    }
+}
+
+/// R6-Q：请求配额准入（token 预检 → 请求占位；`check_tokens=false` 用于不调 LLM 的重放）。
+///
+/// 顺序有意义：token 预检只读，失败时不消耗请求数；请求占位原子 +1 后判超限。
+async fn enforce_ai_quota(
+    state: &AppState,
+    limits: &crate::ai::quota::AiQuotaLimits,
+    tenant_id: i64,
+    user_id: i64,
+    check_tokens: bool,
+) -> Result<(), (AppError, &'static str)> {
+    if !limits.any_enabled() {
+        return Ok(());
+    }
+    let quota = crate::ai::quota::AiQuotaService::new(state.store.as_ref());
+    if check_tokens && let Err(block) = quota.check_tokens(tenant_id, user_id, limits).await {
+        return Err(quota_block_to_error(block));
+    }
+    if let Err(block) = quota.reserve_request(tenant_id, user_id, limits).await {
+        return Err(quota_block_to_error(block));
+    }
+    Ok(())
+}
+
+/// R6-Q：LLM 调用后的 token 结算（指标 + 配额扣减；响应已产生，扣减失败只 WARN 不 500）。
+async fn settle_ai_tokens(
+    state: &AppState,
+    limits: &crate::ai::quota::AiQuotaLimits,
+    tenant_id: i64,
+    user_id: i64,
+    token_usage: Option<crate::ai::provider::TokenUsage>,
+    accounted_tokens: i64,
+) {
+    let metrics = crate::observability::metrics::MetricsRegistry::global();
+    match token_usage {
+        Some(u) if u.effective_total() > 0 => {
+            metrics.record_ai_tokens(
+                u.prompt_tokens.max(0),
+                u.completion_tokens.max(0),
+                u.effective_total(),
+                0,
+            );
+        }
+        _ if accounted_tokens > 0 => {
+            // provider 未上报 usage（或只填了 0）：按服务层保守估算记 estimated 桶
+            metrics.record_ai_tokens(0, 0, 0, accounted_tokens);
+        }
+        _ => {}
+    }
+    let tokens = accounted_tokens.max(0) as u64;
+    if tokens > 0 {
+        let quota = crate::ai::quota::AiQuotaService::new(state.store.as_ref());
+        if quota
+            .charge_tokens(tenant_id, user_id, limits, tokens)
+            .await
+            .is_err()
+        {
+            tracing::warn!("AI token 配额扣减失败（响应已返回；计数随自然日 TTL 自动清理）");
+        }
+    }
+}
+
 /// 当前调用者的字段级权限（M2）隐藏列：按 `FIELD_PERM_TABLES` 全量求值（新增受控表
 /// 自动纳入，不需要逐个 handler 记得加），读取失败一律上抛（fail-closed，不放开隐藏列）。
 async fn load_hidden_fields(
@@ -138,8 +301,9 @@ async fn load_hidden_fields(
         (status = 200, description = "问数结果（含 rows/rowCount/tokenUsage）", body = AjaxResult<AiChatVo>),
         (status = 400, description = "问题为空或超长"),
         (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
-        (status = 429, description = "推理并发闸已满（Retry-After 给出重试秒数）"),
+        (status = 429, description = "推理并发闸已满或租户/用户日请求数/token 配额超限（Retry-After 给出重试秒数）"),
         (status = 500, description = "服务器错误"),
+        (status = 503, description = "AI 配额共享态不可用（fail-closed）"),
     ),
     tag = "ai"
 )]
@@ -148,36 +312,65 @@ pub async fn chat(
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<AiChatDto>,
 ) -> Result<AjaxResult<AiChatVo>, AppError> {
+    let started = std::time::Instant::now();
     // 1. 平台层开关（§5.39 AI-01：运行时有效配置 sys.ai.* 覆盖 config.toml）
     let effective = state.ai_config_service.get_effective().await?;
     if !effective.enabled {
+        record_ai_request("chat", "rejected_disabled", started);
         return Err(AppError::forbidden(&tr!("error.ai.disabled")));
     }
     // 2. PAT 会话拒绝（v4.1-B2：AI 面板仅对交互式会话开放）
     if operator.is_pat() {
+        record_ai_request("chat", "rejected_pat", started);
         return Err(AppError::forbidden(&tr!("error.ai.pat_forbidden")));
     }
     // 3. 租户层能力位 ai.copilot（平台租户恒 on——平台层开关已单独校验；租户 fail-closed）
     let tid = operator.tenant_id();
     let fs = state.tenant_service.tenant_features(tid).await?;
     if tid != 0 && !fs.is_on(FEATURE_AI_COPILOT) {
+        record_ai_request("chat", "rejected_capability", started);
         return Err(AppError::forbidden(&tr!("error.ai.capability_off")));
     }
     // 4. 角色层：ai:chat 由 permission_middleware fail-closed 校验（路由映射已登记）。
-
-    // 4.5 b72（AGENTS A.2）：推理并发闸，闸满立即 429（口径见 [`admit_inference`]）
-    let _inference_permit = admit_inference(&state)?;
-
-    let hidden = load_hidden_fields(&state, &operator).await?;
-    let service = AiService::new(state.db.clone(), effective.clone()).with_hidden_fields(hidden);
-    let started = std::time::Instant::now();
     let uid = operator.user_id_i64()?;
+    // 4.5 b72（AGENTS A.2）：推理并发闸，闸满立即 429（口径见 [`admit_inference`]）
+    let _inference_permit = match admit_inference(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            record_ai_request("chat", "rejected_busy", started);
+            return Err(e);
+        }
+    };
+    // 4.6 R6-Q：token 预检 + 请求数原子占位（限额全 0 时零共享态访问）
+    let limits = crate::ai::quota::AiQuotaLimits::from(&effective);
+    if let Err((e, outcome)) = enforce_ai_quota(&state, &limits, tid, uid, true).await {
+        record_ai_request("chat", outcome, started);
+        return Err(e);
+    }
+    let hidden = match load_hidden_fields(&state, &operator).await {
+        Ok(h) => h,
+        Err(e) => {
+            record_ai_request("chat", "failed", started);
+            return Err(e);
+        }
+    };
+    let service = AiService::new(state.db.clone(), effective.clone()).with_hidden_fields(hidden);
     // AI-02：成功/失败都留痕（spawn 不阻塞响应；写入失败仅日志）
     // b348：失败分支携带 LLM 已消耗的 token 用量（守卫拒绝时计费已发生，
     // 此前 usage 随 Err 丢弃 ⇒ 失败留痕三列 NULL，失败流量成本观测整体失真）
     let outcome = match service.chat(&dto.question, tid, uid).await {
         Ok(o) => o,
         Err(failure) => {
+            settle_ai_tokens(
+                &state,
+                &limits,
+                tid,
+                uid,
+                failure.token_usage,
+                failure.accounted_tokens,
+            )
+            .await;
+            record_ai_request("chat", "failed", started);
             let db = state.db.clone();
             let eff = effective.clone();
             let q = dto.question.clone();
@@ -211,6 +404,16 @@ pub async fn chat(
             )));
         }
     };
+    settle_ai_tokens(
+        &state,
+        &limits,
+        tid,
+        uid,
+        outcome.token_usage,
+        outcome.accounted_tokens,
+    )
+    .await;
+    record_ai_request("chat", "success", started);
     {
         let db = state.db.clone();
         let eff = effective.clone();
@@ -427,7 +630,11 @@ pub async fn list_my_history(
         })?;
     Ok(AjaxResult::success_with_msg(
         "ok",
-        AiHistoryPageVo { items, total },
+        AiHistoryPageVo {
+            items,
+            total,
+            usage: None,
+        },
     ))
 }
 
@@ -468,9 +675,21 @@ pub async fn list_admin_history(
             tracing::error!(error = %e, "查询 AI 历史失败");
             AppError::internal(&crate::tr!("error.common.internal"))
         })?;
+    // R6-Q：管理/平台历史页附带用量统计聚合（与列表共用同一租户范围谓词）
+    let usage = service
+        .admin_history_usage(tid, q.tenant_filter)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "查询 AI 历史用量统计失败");
+            AppError::internal(&crate::tr!("error.common.internal"))
+        })?;
     Ok(AjaxResult::success_with_msg(
         "ok",
-        AiHistoryPageVo { items, total },
+        AiHistoryPageVo {
+            items,
+            total,
+            usage: Some(usage.into()),
+        },
     ))
 }
 
@@ -677,8 +896,9 @@ pub struct AiReplayDto {
         (status = 200, description = "重放结果（含 rows/rowCount 的 JSON 响应体）", body = AjaxResult<AiReplayVo>),
         (status = 400, description = "historyId 非法、历史不存在/非本人或历史 SQL 未通过白名单/安全校验"),
         (status = 403, description = "AI 未启用、租户能力位关闭或 PAT 会话被拒"),
-        (status = 429, description = "推理并发闸已满（Retry-After 给出重试秒数）"),
+        (status = 429, description = "推理并发闸已满或租户/用户日请求数配额超限（Retry-After 给出重试秒数）"),
         (status = 500, description = "服务器错误"),
+        (status = 503, description = "AI 配额共享态不可用（fail-closed）"),
     ),
     tag = "ai"
 )]
@@ -687,32 +907,54 @@ pub async fn replay(
     operator: Operator,
     ValidatedJson(dto): ValidatedJson<AiReplayDto>,
 ) -> Result<AjaxResult<AiReplayVo>, AppError> {
+    let started = std::time::Instant::now();
     // 1. 平台层开关（运行时有效配置）
     let effective = state.ai_config_service.get_effective().await?;
     if !effective.enabled {
+        record_ai_request("replay", "rejected_disabled", started);
         return Err(AppError::forbidden(&tr!("error.ai.disabled")));
     }
     // 2. PAT 会话拒绝（与 chat 同口径：AI 面板仅交互式会话）
     if operator.is_pat() {
+        record_ai_request("replay", "rejected_pat", started);
         return Err(AppError::forbidden(&tr!("error.ai.pat_forbidden")));
     }
     // 3. 租户层能力位
     let tid = operator.tenant_id();
     let fs = state.tenant_service.tenant_features(tid).await?;
     if tid != 0 && !fs.is_on(FEATURE_AI_COPILOT) {
+        record_ai_request("replay", "rejected_capability", started);
         return Err(AppError::forbidden(&tr!("error.ai.capability_off")));
     }
+    let uid = operator.user_id_i64()?;
     // 重放**不调 LLM**（`service.replay` 只重跑库里存的 SQL），但仍占一个推理额度：
     // 它与 chat 打的是同一个 DB 与同一族结果集，放开它等于给"批量重跑历史"留一条无闸通道。
     // 与 chat 共用同一个闸（不得一条有闸一条没有）。
-    let _inference_permit = admit_inference(&state)?;
-    let uid = operator.user_id_i64()?;
-    let hidden = load_hidden_fields(&state, &operator).await?;
+    let _inference_permit = match admit_inference(&state) {
+        Ok(p) => p,
+        Err(e) => {
+            record_ai_request("replay", "rejected_busy", started);
+            return Err(e);
+        }
+    };
+    // R6-Q：请求数配额对重放同样生效（不消耗 token 配额，因为不调用 LLM）
+    let limits = crate::ai::quota::AiQuotaLimits::from(&effective);
+    if let Err((e, outcome)) = enforce_ai_quota(&state, &limits, tid, uid, false).await {
+        record_ai_request("replay", outcome, started);
+        return Err(e);
+    }
+    let hidden = match load_hidden_fields(&state, &operator).await {
+        Ok(h) => h,
+        Err(e) => {
+            record_ai_request("replay", "failed", started);
+            return Err(e);
+        }
+    };
     let service = AiService::new(state.db.clone(), effective.clone()).with_hidden_fields(hidden);
-    let started = std::time::Instant::now();
     let outcome = match service.replay(dto.history_id, tid, uid).await {
         Ok(o) => o,
         Err(e) => {
+            record_ai_request("replay", "failed", started);
             let db = state.db.clone();
             let eff = effective.clone();
             let q = format!("重放#{id}", id = dto.history_id);
@@ -745,6 +987,7 @@ pub async fn replay(
             )));
         }
     };
+    record_ai_request("replay", "success", started);
     {
         let db = state.db.clone();
         let eff = effective.clone();
