@@ -280,7 +280,21 @@ impl SysConfigService {
     ///
     /// 值域/退役闸在**任何写之前**对全部键先跑一遍：不允许写到第三个键才发现第二个非法。
     pub async fn set_platform_values(&self, pairs: &[(&str, &str)]) -> Result<(), ServiceError> {
-        if pairs.is_empty() {
+        self.set_platform_values_with_stmt(pairs, None).await
+    }
+
+    /// 平台键批量写入 + 可选同事务附加语句（b700 R6-U：`/system/aiConfig` 的
+    /// `sys.ai.*` 与 `ai_semantic_config` 语义层长文本必须同一事务提交，任一失败整体回滚）。
+    ///
+    /// `extra` 由调用方用 [`crate::common::sql_dialect::stmt`] 构造（已做 PG 占位符适配），
+    /// 在写闸内、同一 `DatabaseTransaction` 上于平台键之后执行；`rows_affected == 0`
+    /// 视为行缺失错误（不得静默返回成功造成"保存成功但配置没落库"）。
+    pub async fn set_platform_values_with_stmt(
+        &self,
+        pairs: &[(&str, &str)],
+        extra: Option<sea_orm::Statement>,
+    ) -> Result<(), ServiceError> {
+        if pairs.is_empty() && extra.is_none() {
             return Ok(());
         }
         for (key, value) in pairs {
@@ -305,6 +319,14 @@ impl SysConfigService {
             Box::pin(async move {
                 for (key, value) in owned {
                     Self::upsert_platform_row(txn, &key, &value, now).await?;
+                }
+                if let Some(stmt) = extra {
+                    let res = txn.execute_raw(stmt).await?;
+                    if res.rows_affected() == 0 {
+                        return Err(sea_orm::DbErr::Custom(
+                            "extra config update affected 0 rows".into(),
+                        ));
+                    }
                 }
                 Ok(())
             })

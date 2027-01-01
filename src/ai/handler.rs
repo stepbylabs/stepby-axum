@@ -354,7 +354,16 @@ pub async fn chat(
             return Err(e);
         }
     };
-    let service = AiService::new(state.db.clone(), effective.clone()).with_hidden_fields(hidden);
+    let semantic = match state.ai_config_service.semantic_config().await {
+        Ok(s) => s,
+        Err(e) => {
+            record_ai_request("chat", "failed", started);
+            return Err(e.into());
+        }
+    };
+    let service = AiService::new(state.db.clone(), effective.clone())
+        .with_hidden_fields(hidden)
+        .with_semantic_config(semantic);
     // AI-02：成功/失败都留痕（spawn 不阻塞响应；写入失败仅日志）
     // b348：失败分支携带 LLM 已消耗的 token 用量（守卫拒绝时计费已发生，
     // 此前 usage 随 Err 丢弃 ⇒ 失败留痕三列 NULL，失败流量成本观测整体失真）

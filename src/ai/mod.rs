@@ -18,6 +18,7 @@ pub mod handler;
 pub mod policy;
 pub mod provider;
 pub mod quota;
+pub mod semantic;
 pub mod service;
 pub mod sql_guard;
 

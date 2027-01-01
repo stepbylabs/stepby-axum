@@ -101,6 +101,11 @@ pub(crate) async fn ensure_shared_store_tables(db: &DatabaseConnection) -> anyho
     // 与迁移 m20270101_000003 共用 `seed_ai_quota_config_keys`（单一事实源；幂等不覆盖已改值）。
     migration::migrations::m20270101_000003_ai_quota_config_keys::seed_ai_quota_config_keys(db)
         .await?;
+    // 批 700（R6-U）：NL2SQL 语义层配置表（固定 id=1 单行，四列可空 TEXT 承载长文本）
+    // + 幂等种子行，与迁移 m20270101_000004 共用 `ensure_ai_semantic_config_table`
+    // （单一事实源；不覆盖管理员已改值；不占用 sys_config 的 varchar(255)）。
+    migration::migrations::m20270101_000004_ai_semantic_config::ensure_ai_semantic_config_table(db)
+        .await?;
     // 批 698（R6-S1）：存量库 `sys.ai.allowed_tables` 旧默认（含 sys_config/sys_tenant）
     // 收紧为新 10 表默认——只精确匹配旧默认值，管理员自定义值不动；与迁移
     // m20270101_000002 共用 `tighten_ai_allowed_tables_default`（单一事实源）。

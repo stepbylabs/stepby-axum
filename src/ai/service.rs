@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ai::policy;
 use crate::ai::provider::{AiProvider, OpenAiCompatibleProvider};
+use crate::ai::semantic::{self, AiSemanticConfig};
 use crate::ai::sql_guard::{self, TablePolicy};
 use crate::config::settings::AiConfig;
 use crate::entity::sys_user;
@@ -100,6 +101,10 @@ pub struct TableSchema {
     /// 当前调用者被字段级权限（M2）隐藏、且真实存在于该表的列（小写）。
     /// 与敏感列一样不进 prompt / `/ai/tables`；守卫逐表拒绝显式引用与通配符。
     pub hidden_columns: Vec<String>,
+    /// R6-U：表注释（PG/MySQL information_schema 元数据；SQLite 无原生表注释则为 None）。
+    pub table_comment: Option<String>,
+    /// R6-U：可见列注释（键为列名，仅非空注释入表；隐藏/敏感列不会进入）。
+    pub column_comments: HashMap<String, String>,
 }
 
 impl TableSchema {
@@ -164,6 +169,8 @@ pub struct AiService {
     /// 由 handler 从 `SysRoleFieldPermService::hidden_fields` 解析后注入；直接构造
     /// `AiService` 的测试/内部调用默认为空 = 关闭态零行为变化。
     pub hidden_fields: HashMap<String, HashSet<String>>,
+    /// R6-U 语义层配置（术语/示例/模板/字典映射）；默认全空 = 提示词与增强前逐字一致。
+    pub semantic: AiSemanticConfig,
 }
 
 impl AiService {
@@ -172,7 +179,14 @@ impl AiService {
             db,
             config,
             hidden_fields: HashMap::new(),
+            semantic: AiSemanticConfig::default(),
         }
+    }
+
+    /// 注入 R6-U 语义层配置（handler 从 `ai_semantic_config` 单行读取；直接构造默认关闭）。
+    pub fn with_semantic_config(mut self, semantic: AiSemanticConfig) -> Self {
+        self.semantic = semantic;
+        self
     }
 
     /// 注入当前调用者的字段级权限隐藏列（表名/列名大小写不敏感）。
@@ -238,9 +252,24 @@ impl AiService {
                     // `table_schema = current_schema()` 不可省：information_schema.columns 是
                     // 全库视图，同名表在别的 schema 里也有行 ⇒ 不限定会把两套列混成一份 schema
                     // 喂给 LLM（MySQL 分支的 `DATABASE()` 是同一口径）。
+                    // R6-U：附带列注释与表注释（pg_description，objsubid=0 为表级）；
+                    // 注释经 sanitize_comment 折叠空白/截断后只进提示词。
                     let stmt = Statement::from_sql_and_values(
                         backend,
-                        "SELECT column_name AS name, data_type AS type FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema() ORDER BY ordinal_position",
+                        "SELECT c.column_name AS name, c.data_type AS type, \
+                         COALESCE(pgd.description, '') AS comment, \
+                         COALESCE(pgd_t.description, '') AS table_comment \
+                         FROM information_schema.columns c \
+                         LEFT JOIN pg_catalog.pg_namespace ns ON ns.nspname = c.table_schema \
+                         LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = ns.oid AND cls.relname = c.table_name \
+                         LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = cls.oid AND att.attname = c.column_name \
+                           AND att.attnum > 0 AND NOT att.attisdropped \
+                         LEFT JOIN pg_catalog.pg_description pgd ON pgd.objoid = cls.oid \
+                           AND pgd.objsubid = att.attnum AND pgd.classoid = 'pg_class'::regclass \
+                         LEFT JOIN pg_catalog.pg_description pgd_t ON pgd_t.objoid = cls.oid \
+                           AND pgd_t.objsubid = 0 AND pgd_t.classoid = 'pg_class'::regclass \
+                         WHERE c.table_name = $1 AND c.table_schema = current_schema() \
+                         ORDER BY c.ordinal_position",
                         [table.as_str().into()],
                     );
                     self.db
@@ -251,7 +280,13 @@ impl AiService {
                 DbBackend::MySql => {
                     let stmt = Statement::from_sql_and_values(
                         backend,
-                        "SELECT column_name AS name, data_type AS type FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE() ORDER BY ordinal_position",
+                        "SELECT c.column_name AS name, c.data_type AS type, \
+                         COALESCE(c.column_comment, '') AS comment, \
+                         COALESCE(t.table_comment, '') AS table_comment \
+                         FROM information_schema.columns c \
+                         JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
+                         WHERE c.table_name = ? AND c.table_schema = DATABASE() \
+                         ORDER BY c.ordinal_position",
                         [table.as_str().into()],
                     );
                     self.db
@@ -264,23 +299,40 @@ impl AiService {
             // 列名与列型是喂给模型的 schema 文本本身：读失败折成空串会得到
             // `- orders(,)` 这种**看着合法**的残缺 schema，模型据此生成的 SQL 只会莫名其妙失败，
             // 而运维从界面看不出"schema 探测坏了"。这里函数已在 Result 链上，一律上抛。
-            let mut raw_columns = Vec::with_capacity(rows.len());
+            // R6-U：第三元为规范化后的列注释（SQLite PRAGMA 无注释列 ⇒ 为空串）。
+            let mut raw_columns: Vec<(String, String, String)> = Vec::with_capacity(rows.len());
+            let mut table_comment: Option<String> = None;
             for r in &rows {
                 let name = crate::common::raw_cell::required_str(r, "name")
                     .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列名：{e}"))?;
                 let col_type = crate::common::raw_cell::required_str(r, "type")
                     .map_err(|e| anyhow::anyhow!("表 `{table}` 的 information_schema 列型：{e}"))?;
-                raw_columns.push((name, col_type));
+                let comment = crate::common::raw_cell::optional_str(r, "comment")
+                    .ok()
+                    .flatten()
+                    .map(|s| semantic::sanitize_comment(&s))
+                    .unwrap_or_default();
+                if table_comment.is_none() {
+                    let tc = crate::common::raw_cell::optional_str(r, "table_comment")
+                        .ok()
+                        .flatten()
+                        .map(|s| semantic::sanitize_comment(&s))
+                        .unwrap_or_default();
+                    if !tc.is_empty() {
+                        table_comment = Some(tc);
+                    }
+                }
+                raw_columns.push((name, col_type, comment));
             }
             let table_hidden = self.hidden_columns_for(table);
             // 能力标记从真实列集合派生（不可变）：不写"先 false 后置 true"的可变占位形态，
             // 否则占位能力位门禁（R1）会把它当成恒假能力位——这里确实是逐列算出来的。
             let has_del_flag = raw_columns
                 .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("del_flag"));
+                .any(|(name, _, _)| name.eq_ignore_ascii_case("del_flag"));
             let mut hidden_columns: Vec<String> = raw_columns
                 .iter()
-                .map(|(name, _)| name.to_ascii_lowercase())
+                .map(|(name, _, _)| name.to_ascii_lowercase())
                 .filter(|name| table_hidden.contains(name))
                 .collect();
             // 字段级权限（M2）：当前角色被隐藏的列与敏感列一样从 prompt/tables 剔除，
@@ -289,16 +341,24 @@ impl AiService {
             hidden_columns.dedup();
             // S1：敏感列不进入 schema（提示词与 /ai/tables 均看不到）；但表级标记
             // 保留，守卫据此拒绝 `SELECT *` / `alias.*`。
-            let has_sensitive_columns = raw_columns.iter().any(|(name, _)| {
+            let has_sensitive_columns = raw_columns.iter().any(|(name, _, _)| {
                 let lower = name.to_ascii_lowercase();
                 !table_hidden.contains(&lower) && policy::is_sensitive_column_name(name)
             });
+            // R6-U：列注释同样只保留当前可见（非隐藏且非敏感）列，避免注释泄露隐藏列存在。
+            let visible_column = |name: &str| {
+                let lower = name.to_ascii_lowercase();
+                !table_hidden.contains(&lower) && !policy::is_sensitive_column_name(name)
+            };
+            let column_comments: HashMap<String, String> = raw_columns
+                .iter()
+                .filter(|(name, _, comment)| visible_column(name) && !comment.is_empty())
+                .map(|(name, _, comment)| (name.clone(), comment.clone()))
+                .collect();
             let cols: Vec<(String, String)> = raw_columns
                 .into_iter()
-                .filter(|(name, _)| {
-                    let lower = name.to_ascii_lowercase();
-                    !table_hidden.contains(&lower) && !policy::is_sensitive_column_name(name)
-                })
+                .filter(|(name, _, _)| visible_column(name))
+                .map(|(name, data_type, _)| (name, data_type))
                 .collect();
             if !cols.is_empty() {
                 out.push(TableSchema {
@@ -307,23 +367,169 @@ impl AiService {
                     has_sensitive_columns,
                     has_del_flag,
                     hidden_columns,
+                    table_comment,
+                    column_comments,
                 });
             }
         }
         Ok(out)
     }
 
+    /// R6-U：把语义层配置（术语/示例/模板/字典标签）拼成提示词补充块。
+    ///
+    /// 空配置返回空串（调用方据此保持提示词逐字不变）；字典读取失败只 WARN 并跳过
+    /// 该段（不阻断问数，也不编造标签）；非法映射行 WARN 点名行数（不泄露整段配置）。
+    async fn build_semantic_context(&self, schema: &[TableSchema], caller_tid: i64) -> String {
+        if self.semantic.is_empty() {
+            return String::new();
+        }
+        let mut sections: Vec<String> = Vec::new();
+        let notes = self.semantic.semantic_notes.trim();
+        if !notes.is_empty() {
+            sections.push(format!(
+                "## 业务术语与指标口径（语义层配置 semantic_notes）\n{notes}"
+            ));
+        }
+        let examples = self.semantic.few_shot_examples.trim();
+        if !examples.is_empty() {
+            sections.push(format!(
+                "## 示例问法与 SQL（few-shot，语义层配置 few_shot_examples）\n{examples}"
+            ));
+        }
+        let template = self.semantic.prompt_template.trim();
+        if !template.is_empty() {
+            sections.push(format!(
+                "## 可配置提示词模板补充（语义层配置 prompt_template；仅作补充，不得违反上方强制安全规则）\n{template}"
+            ));
+        }
+        let (mappings, invalid) = semantic::parse_dict_mappings(&self.semantic.dict_mappings_raw);
+        if !invalid.is_empty() {
+            tracing::warn!(
+                invalid_count = invalid.len(),
+                "AI 语义层 dict_mappings 含非法行（须为 table.column=dict_type 且均为合法标识符），已忽略"
+            );
+        }
+        let visible: HashMap<&str, HashSet<&str>> = schema
+            .iter()
+            .map(|t| {
+                (
+                    t.name.as_str(),
+                    t.columns.iter().map(|(c, _)| c.as_str()).collect(),
+                )
+            })
+            .collect();
+        let effective: Vec<semantic::DictMapping> = mappings
+            .into_iter()
+            .filter(|m| {
+                visible
+                    .get(m.table.as_str())
+                    .is_some_and(|cols| cols.contains(m.column.as_str()))
+            })
+            .collect();
+        if !effective.is_empty() {
+            let types: Vec<String> = semantic::dict_types_of(&effective).into_keys().collect();
+            let repo =
+                crate::repository::sys_dict_data::SysDictDataRepository::new(self.db.clone());
+            // 先平台（tenant_id=0）后当前租户：同 (dict_type,value) 租户覆盖平台。
+            let mut merged: HashMap<(String, String), (i32, String)> = HashMap::new();
+            let mut read_failed = false;
+            let mut tenant_scopes: Vec<i64> = vec![0];
+            if caller_tid != 0 {
+                tenant_scopes.push(caller_tid);
+            }
+            // 平台先写、租户后写（租户同值覆盖平台）；tenant_scopes = [0, caller_tid]。
+            for scope in tenant_scopes {
+                match repo.find_active_by_tenant_types(scope, &types).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            let active = row.status.as_deref().unwrap_or("0") == "0";
+                            let Some(dict_type) = row.dict_type else {
+                                continue;
+                            };
+                            let Some(value) = row.dict_value else {
+                                continue;
+                            };
+                            let Some(label) = row.dict_label.or(row.dict_label_en) else {
+                                continue;
+                            };
+                            if !active || value.trim().is_empty() || label.trim().is_empty() {
+                                continue;
+                            }
+                            merged.insert((dict_type, value), (row.dict_sort.unwrap_or(0), label));
+                        }
+                    }
+                    Err(e) => {
+                        read_failed = true;
+                        tracing::warn!(%e, scope, "AI 语义层读取 sys_dict_data 失败，跳过字典注入");
+                    }
+                }
+            }
+            if !read_failed {
+                let mut by_type: HashMap<String, Vec<(i32, String, String)>> = HashMap::new();
+                for ((dict_type, value), (sort, label)) in merged {
+                    by_type
+                        .entry(dict_type)
+                        .or_default()
+                        .push((sort, value, label));
+                }
+                let mut lines = Vec::new();
+                for m in &effective {
+                    let Some(rows) = by_type.get(&m.dict_type) else {
+                        continue;
+                    };
+                    let rendered = semantic::render_dict_values(rows.clone());
+                    if !rendered.is_empty() {
+                        lines.push(format!(
+                            "- {}.{}（字典 {}）：{}",
+                            m.table, m.column, m.dict_type, rendered
+                        ));
+                    }
+                }
+                if !lines.is_empty() {
+                    sections.push(format!(
+                        "## 数据字典（字段取值语义，来自 sys_dict_data）\n{}",
+                        lines.join("\n")
+                    ));
+                }
+            }
+        }
+        semantic::truncate_chars(&sections.join("\n\n"), semantic::MAX_SEMANTIC_CONTEXT_CHARS)
+    }
+
+    /// 把语义补充块追加到强制规则/白名单 schema 之后（强制规则始终在前且不可被覆盖）。
+    fn append_semantic_context(mut prompt: String, context: &str) -> String {
+        let context = context.trim();
+        if context.is_empty() {
+            return prompt;
+        }
+        prompt.push_str("\n\n");
+        prompt.push_str(context);
+        prompt
+    }
+
     fn system_prompt(schema: &[TableSchema], caller_tid: i64) -> String {
         let mut schema_text = String::new();
         for t in schema {
+            let columns_text = t
+                .columns
+                .iter()
+                .map(
+                    |(c, ty)| match t.column_comments.get(c).filter(|s| !s.is_empty()) {
+                        Some(comment) => format!("{c} {ty} -- {comment}"),
+                        None => format!("{c} {ty}"),
+                    },
+                )
+                .collect::<Vec<_>>()
+                .join(", ");
+            let table_comment = t
+                .table_comment
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" -- {s}"))
+                .unwrap_or_default();
             schema_text.push_str(&format!(
-                "- {}({})\n",
-                t.name,
-                t.columns
-                    .iter()
-                    .map(|(c, ty)| format!("{c} {ty}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "- {}({}){}\n",
+                t.name, columns_text, table_comment
             ));
         }
         let tenant_rule = if caller_tid != 0 {
@@ -749,12 +955,83 @@ impl AiService {
         format!("'{escaped}'")
     }
 
-    /// 主编排：question → LLM → 守卫 → 受控执行
+    /// R6-U：从一次 LLM 回复提取 SQL 并通过守卫；提取失败或守卫拒绝都返回可反馈给
+    /// 模型重写的错误文本（执行期错误不在此列，不重试）。
+    fn guard_answer(
+        &self,
+        schema: &[TableSchema],
+        answer: &str,
+        caller_tid: i64,
+    ) -> Result<sql_guard::Guarded, String> {
+        let raw_sql = Self::extract_sql(answer)
+            .ok_or_else(|| "未能从 AI 回复中提取 SQL，请换个问法或稍后再试".to_string())?;
+        let policies: Vec<TablePolicy> = schema.iter().map(TableSchema::guard_policy).collect();
+        sql_guard::guard(&raw_sql, caller_tid, &policies, self.config.max_rows)
+            .map_err(|v| format!("AI 生成的 SQL 未通过安全校验: {v}"))
+    }
+
+    /// R6-U：受控重写提示词（只喂给 LLM 一次，不执行上一次 SQL；长度受限防止提示词膨胀）。
+    fn build_rewrite_user_prompt(question: &str, previous_answer: &str, error: &str) -> String {
+        let previous = semantic::truncate_chars(previous_answer.trim(), 1500);
+        let error = semantic::truncate_chars(error, 500);
+        format!(
+            "原问题：{}\n\n你上一次的输出：\n{}\n\n上一次生成的 SQL 未通过系统校验：{}\n\
+             请根据错误修正后重新给出符合全部规则的一条 SQL（必须显式列出安全列、对 FROM/JOIN 每个表写\
+             <别名>.tenant_id 条件、只使用白名单表，禁止子查询/UNION/OR）。输出格式同前：先用 ```sql 代码块给出 SQL，再简短说明。",
+            question.trim(),
+            previous,
+            error
+        )
+    }
+
+    /// 合并两次 LLM 调用的 token 用量（任一缺失时保留已知的一份）。
+    fn merge_token_usage(
+        first: Option<crate::ai::provider::TokenUsage>,
+        second: Option<crate::ai::provider::TokenUsage>,
+    ) -> Option<crate::ai::provider::TokenUsage> {
+        match (first, second) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (Some(a), Some(b)) => Some(crate::ai::provider::TokenUsage {
+                prompt_tokens: a.prompt_tokens.saturating_add(b.prompt_tokens),
+                completion_tokens: a.completion_tokens.saturating_add(b.completion_tokens),
+                total_tokens: a.total_tokens.saturating_add(b.total_tokens),
+            }),
+        }
+    }
+
+    /// R6-Q/R6-U 配额估算：实耗 `effective_total > 0` 优先，否则按 system prompt +
+    /// 每轮用户消息 + 每轮回答估算（重试时两轮都计入，避免多一次调用免计费）。
+    fn accounted_tokens(
+        usage: Option<crate::ai::provider::TokenUsage>,
+        system_prompt: &str,
+        user_prompts: &[&str],
+        answers: &[&str],
+    ) -> i64 {
+        if let Some(total) = usage.map(|u| u.effective_total()).filter(|n| *n > 0) {
+            return total;
+        }
+        let prompt_tokens = user_prompts.iter().fold(
+            crate::ai::provider::estimate_tokens(system_prompt),
+            |acc, p| acc.saturating_add(crate::ai::provider::estimate_tokens(p.trim())),
+        );
+        let completion_tokens = answers.iter().fold(0i64, |acc, a| {
+            acc.saturating_add(crate::ai::provider::estimate_tokens(a))
+        });
+        prompt_tokens.saturating_add(completion_tokens)
+    }
+
+    /// 主编排：question → LLM → 守卫 →（可选一次受控重写）→ 受控执行
     ///
     /// b348：失败以 [`AiChatFailure`] 携带已消耗的 token 用量——LLM 调用成功但
     /// `extract_sql`/`sql_guard`/执行失败时，供应商计费已经发生，usage 随 Err 整体丢弃
     /// 会让 handler 的失败留痕行三列落 NULL，失败流量的 token 成本在账面上凭空消失
     /// （提示词调优期间守卫拒绝恰是高频结局，§5.57 观测对失败流量整体失真）。
+    ///
+    /// R6-U：仅当首次回复「无法提取 SQL」或「SQL 守卫拒绝」时，把守卫错误反馈给 LLM
+    /// **至多重写一次**；执行失败/重写调用失败/第二次仍不通过都不再重试。语义层配置
+    /// （术语/示例/模板/字典）在强制规则与白名单 schema 之后追加，不覆盖安全规则。
     pub async fn chat(
         &self,
         question: &str,
@@ -773,54 +1050,97 @@ impl AiService {
             if schema.is_empty() {
                 anyhow::bail!("白名单表 schema 为空（请检查 [ai].allowed_tables）");
             }
-            let system_prompt = Self::system_prompt(&schema, caller_tid);
+            let base_prompt = Self::system_prompt(&schema, caller_tid);
+            let semantic_context = self.build_semantic_context(&schema, caller_tid).await;
+            let system_prompt = Self::append_semantic_context(base_prompt, &semantic_context);
             // §5.57 token 观测：complete_detailed 返回文本 + provider 上报的用量（None=未上报）
             let completion = self.provider().complete_detailed(&system_prompt, q).await?;
             Ok::<_, anyhow::Error>((schema, completion.text, completion.usage, system_prompt))
         };
         // LLM 之前/调用本身的失败：无用量可带（None 即如实）
-        let (schema, answer, token_usage, system_prompt) =
+        let (schema, first_answer, first_usage, system_prompt) =
             pre_llm.await.map_err(|error| AiChatFailure {
                 error,
                 token_usage: None,
                 accounted_tokens: 0,
             })?;
+        let q = question.trim();
         // R6-Q：配额扣减口径——provider 上报了正数用量按实耗，否则用保守字符估算
-        // （估算覆盖 system_prompt + 用户问题 + 回答，仅影响配额/指标，不改响应里的 token_usage）。
-        let actual_total = token_usage
-            .as_ref()
-            .map(crate::ai::provider::TokenUsage::effective_total)
-            .filter(|n| *n > 0);
-        let accounted_tokens = actual_total.unwrap_or_else(|| {
-            let prompt_tokens = crate::ai::provider::estimate_tokens(&system_prompt)
-                .saturating_add(crate::ai::provider::estimate_tokens(question.trim()));
-            let completion_tokens = crate::ai::provider::estimate_tokens(&answer);
-            prompt_tokens.saturating_add(completion_tokens)
-        });
+        //（估算覆盖 system_prompt + 用户问题 + 回答，仅影响配额/指标，不改响应里的 token_usage）。
+        let first_accounted =
+            Self::accounted_tokens(first_usage, &system_prompt, &[q], &[first_answer.as_str()]);
         // LLM 已成功（计费已发生）：此后的失败把 usage 带出去（见 AiChatFailure 文档）
-        let post_llm = async {
-            let raw_sql = Self::extract_sql(&answer)
-                .context("未能从 AI 回复中提取 SQL，请换个问法或稍后再试")?;
-            let policies: Vec<TablePolicy> = schema.iter().map(TableSchema::guard_policy).collect();
-            let guarded = sql_guard::guard(&raw_sql, caller_tid, &policies, self.config.max_rows)
-                .map_err(|v| anyhow::anyhow!("AI 生成的 SQL 未通过安全校验: {v}"))?;
-            // S2：数据权限谓词只注入执行 SQL，不写回 guarded.sql（历史/响应保持守卫后的 SQL）
-            let exec_sql = self
-                .apply_data_rule_scope(&guarded, caller_tid, caller_uid)
-                .await?;
-            let (columns, rows) = self.execute_rows_for_refs(&exec_sql, &guarded.refs).await?;
-            Ok(AiChatOutcome {
-                sql: guarded.sql,
-                tables: guarded.tables,
-                columns,
-                rows,
-                answer: answer.clone(),
-                token_usage,
-                accounted_tokens,
-            })
+        let (answer, guarded, token_usage, accounted_tokens) = match self.guard_answer(
+            &schema,
+            &first_answer,
+            caller_tid,
+        ) {
+            Ok(g) => (first_answer, g, first_usage, first_accounted),
+            Err(first_error) => {
+                let rewrite_prompt =
+                    Self::build_rewrite_user_prompt(q, &first_answer, &first_error);
+                let retry = self
+                    .provider()
+                    .complete_detailed(&system_prompt, &rewrite_prompt)
+                    .await
+                    .map_err(|e| AiChatFailure {
+                        error: e.context(format!(
+                            "首次 SQL 校验未通过（{first_error}），受控重写调用失败"
+                        )),
+                        token_usage: first_usage,
+                        accounted_tokens: first_accounted,
+                    })?;
+                let combined_usage = Self::merge_token_usage(first_usage, retry.usage);
+                let combined_accounted = Self::accounted_tokens(
+                    combined_usage,
+                    &system_prompt,
+                    &[q, rewrite_prompt.as_str()],
+                    &[first_answer.as_str(), retry.text.as_str()],
+                );
+                match self.guard_answer(&schema, &retry.text, caller_tid) {
+                    Ok(g) => (retry.text, g, combined_usage, combined_accounted),
+                    Err(second_error) => {
+                        return Err(AiChatFailure {
+                            error: anyhow::anyhow!(
+                                "AI 生成的 SQL 在受控重写一次后仍未通过安全校验（首次：{first_error}；重写后：{second_error}）"
+                            ),
+                            token_usage: combined_usage,
+                            accounted_tokens: combined_accounted,
+                        });
+                    }
+                }
+            }
         };
-        post_llm.await.map_err(|error| AiChatFailure {
-            error,
+        // S2：数据权限谓词只注入执行 SQL，不写回 guarded.sql（历史/响应保持守卫后的 SQL）
+        let exec_sql = match self
+            .apply_data_rule_scope(&guarded, caller_tid, caller_uid)
+            .await
+        {
+            Ok(sql) => sql,
+            Err(error) => {
+                return Err(AiChatFailure {
+                    error,
+                    token_usage,
+                    accounted_tokens,
+                });
+            }
+        };
+        let (columns, rows) = match self.execute_rows_for_refs(&exec_sql, &guarded.refs).await {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(AiChatFailure {
+                    error,
+                    token_usage,
+                    accounted_tokens,
+                });
+            }
+        };
+        Ok(AiChatOutcome {
+            sql: guarded.sql,
+            tables: guarded.tables,
+            columns,
+            rows,
+            answer,
             token_usage,
             accounted_tokens,
         })
@@ -1468,6 +1788,8 @@ mod tests {
             has_sensitive_columns: true,
             has_del_flag: true,
             hidden_columns: vec![],
+            table_comment: None,
+            column_comments: HashMap::new(),
         }];
         let tenant = AiService::system_prompt(&schema, 7);
         assert!(!tenant.contains("6. 6."), "规则编号不得重复: {tenant}");
@@ -2699,5 +3021,298 @@ mod tests {
         )
         .expect("含单引号 like 规则应转义");
         assert_eq!(quoted, "sys_user.user_name LIKE '%O''Brien%'");
+    }
+
+    /// R6-U：语义层配置（术语/示例/模板/字典）注入提示词末尾，强制规则保持在前；
+    /// 字典按租户覆盖平台、过滤停用行；映射只对当前可见列生效（隐藏/不存在列忽略）。
+    #[tokio::test]
+    async fn semantic_context_injects_notes_examples_template_and_tenant_dict_override() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_dict_data (
+                tenant_id INTEGER NOT NULL DEFAULT 0,
+                dict_code INTEGER PRIMARY KEY AUTOINCREMENT,
+                dict_sort INTEGER,
+                dict_label TEXT,
+                dict_label_en TEXT,
+                dict_value TEXT,
+                dict_type TEXT,
+                css_class TEXT,
+                list_class TEXT,
+                is_default TEXT,
+                status TEXT,
+                create_by TEXT,
+                create_time TEXT,
+                update_by TEXT,
+                update_time TEXT,
+                remark TEXT,
+                del_flag TEXT
+            )",
+        )
+        .await
+        .expect("建字典表");
+        db.execute_unprepared(
+            "INSERT INTO sys_dict_data (tenant_id, dict_sort, dict_label, dict_value, dict_type, status, del_flag) VALUES \
+             (0, 1, '正常', '0', 'sys_normal_disable', '0', '0'), \
+             (0, 2, '停用', '1', 'sys_normal_disable', '0', '0'), \
+             (7, 2, '租户停用', '1', 'sys_normal_disable', '0', '0'), \
+             (0, 3, '停用旧值', '2', 'sys_normal_disable', '1', '0'), \
+             (0, 1, '隐藏列字典', '1', 'hidden_dict', '0', '0')",
+        )
+        .await
+        .expect("插字典行");
+        let schema = vec![TableSchema {
+            name: "sys_user".into(),
+            columns: vec![
+                ("user_id".into(), "INTEGER".into()),
+                ("status".into(), "CHAR".into()),
+            ],
+            has_sensitive_columns: false,
+            has_del_flag: false,
+            hidden_columns: vec![],
+            table_comment: Some("用户账号表".into()),
+            column_comments: HashMap::from([("status".into(), "账号状态".into())]),
+        }];
+        let svc = AiService::new(db, AiConfig::default()).with_semantic_config(
+            AiSemanticConfig::bounded(
+                "GMV=已完成订单金额合计",
+                "问：用户总数 => SELECT COUNT(user_id) FROM sys_user WHERE tenant_id = 7",
+                "优先使用 status 列判断账号是否可用。",
+                "sys_user.status=sys_normal_disable\nsys_user.no_such_col=hidden_dict\nbad-line",
+            ),
+        );
+        let context = svc.build_semantic_context(&schema, 7).await;
+        assert!(context.contains("GMV=已完成订单金额合计"), "术语必须注入");
+        assert!(context.contains("few-shot"), "示例段必须存在");
+        assert!(context.contains("可配置提示词模板补充"), "模板段必须存在");
+        assert!(context.contains("sys_user.status"), "合法映射必须渲染");
+        assert!(context.contains("0=正常"), "必须渲染字典值标签");
+        assert!(
+            context.contains("1=租户停用") && !context.contains("1=停用"),
+            "同值租户字典必须覆盖平台标签，实际: {context}"
+        );
+        assert!(
+            !context.contains("停用旧值"),
+            "停用字典行（status!=0）不得注入"
+        );
+        assert!(
+            !context.contains("no_such_col") && !context.contains("隐藏列字典"),
+            "非可见列/不存在列的映射不得注入: {context}"
+        );
+
+        let prompt =
+            AiService::append_semantic_context(AiService::system_prompt(&schema, 7), &context);
+        assert!(
+            prompt.starts_with("你是后台管理系统的只读数据查询助手"),
+            "强制规则必须仍在前部且不可被模板覆盖"
+        );
+        assert!(
+            prompt.contains("用户账号表") && prompt.contains("账号状态"),
+            "schema 注释必须可见"
+        );
+        assert!(
+            prompt.ends_with("- sys_user.status（字典 sys_normal_disable）：0=正常，1=租户停用"),
+            "字典段在补充块末尾且租户标签已覆盖平台，实际尾部: {prompt}"
+        );
+        assert!(
+            prompt.contains("优先使用 status 列判断账号是否可用。"),
+            "可配置模板补充必须注入"
+        );
+        // 空增强保持提示词逐字不变
+        let base = AiService::system_prompt(&schema, 7);
+        assert_eq!(
+            AiService::append_semantic_context(base.clone(), "   "),
+            base
+        );
+    }
+
+    /// R6-U：一次受控重写的边界判据——提取/守卫错误可重试、重写提示词含原问题与错误且截断；
+    /// 两次调用的 token 用量合并（真实开关/次数由 chat 的至多一次重写结构保证）。
+    #[tokio::test]
+    async fn retry_helpers_bound_prompt_and_merge_usage() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        let svc = AiService::new(db, AiConfig::default());
+        let schema = vec![TableSchema {
+            name: "sys_user".into(),
+            columns: vec![
+                ("user_id".into(), "INTEGER".into()),
+                ("tenant_id".into(), "INTEGER".into()),
+            ],
+            has_sensitive_columns: true,
+            has_del_flag: true,
+            hidden_columns: vec![],
+            table_comment: None,
+            column_comments: HashMap::new(),
+        }];
+        let ok = svc
+            .guard_answer(
+                &schema,
+                "```sql\nSELECT user_id FROM sys_user WHERE tenant_id = 7\n```",
+                7,
+            )
+            .expect("合法 SQL 应通过守卫");
+        assert!(ok.sql.contains("sys_user"));
+        let missing = match svc.guard_answer(&schema, "抱歉我不知道", 7) {
+            Err(e) => e,
+            Ok(_) => panic!("无法提取 SQL 必须返回可反馈错误"),
+        };
+        assert!(missing.contains("未能从 AI 回复中提取 SQL"), "{missing}");
+        let rejected = match svc.guard_answer(
+            &schema,
+            "```sql\nSELECT password FROM sys_user WHERE tenant_id = 7\n```",
+            7,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("敏感列必须被守卫拒绝"),
+        };
+        assert!(rejected.contains("未通过安全校验"), "{rejected}");
+
+        let long_answer = "错".repeat(5000);
+        let rewrite = AiService::build_rewrite_user_prompt("列出用户", &long_answer, &rejected);
+        assert!(rewrite.contains("原问题：列出用户"));
+        assert!(rewrite.contains(&rejected));
+        assert!(
+            rewrite.chars().count() < 2500,
+            "重写提示词必须有界，实际 {} 字",
+            rewrite.chars().count()
+        );
+
+        let first = crate::ai::provider::TokenUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+        };
+        let second = crate::ai::provider::TokenUsage {
+            prompt_tokens: 20,
+            completion_tokens: 8,
+            total_tokens: 28,
+        };
+        let merged = AiService::merge_token_usage(Some(first), Some(second)).expect("合并用量");
+        assert_eq!(merged.prompt_tokens, 30);
+        assert_eq!(merged.completion_tokens, 13);
+        assert_eq!(merged.total_tokens, 43);
+        assert_eq!(AiService::merge_token_usage(Some(first), None), Some(first));
+        assert_eq!(AiService::merge_token_usage(None, None), None);
+
+        let estimate_once = AiService::accounted_tokens(None, "系统提示词", &["问题"], &["回答一"]);
+        let estimate_retry = AiService::accounted_tokens(
+            None,
+            "系统提示词",
+            &["问题", "重写提示词"],
+            &["回答一", "回答二"],
+        );
+        assert!(
+            estimate_retry > estimate_once,
+            "重试轮次的 token 估算必须计入配额"
+        );
+        assert_eq!(
+            AiService::accounted_tokens(Some(merged), "系统提示词", &["问题"], &["回答"]),
+            43,
+            "provider 实耗优先于估算"
+        );
+    }
+
+    /// R6-U：真实 HTTP 往返（本地 OpenAI 兼容桩服务）验证 chat 的受控重写闭环：
+    /// 首次返回敏感列 SQL 被守卫拒绝 → 仅重写一次并携带原问题/错误 → 第二次通过守卫执行成功，
+    /// 两次 provider 用量合并（15 + 15 = 30）且调用次数恰为 2。
+    #[tokio::test]
+    async fn chat_rewrites_once_after_guard_failure_and_merges_usage() {
+        let db = Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_user (user_id INTEGER, tenant_id INTEGER, del_flag TEXT, password TEXT)",
+        )
+        .await
+        .expect("建 sys_user");
+        db.execute_unprepared(
+            "INSERT INTO sys_user (user_id, tenant_id, del_flag, password) VALUES (1, 7, '0', 'secret')",
+        )
+        .await
+        .expect("插用户行");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地桩端口");
+        let addr = listener.local_addr().expect("取端口");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post({
+                let calls = calls.clone();
+                let prompts = prompts.clone();
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let calls = calls.clone();
+                    let prompts = prompts.clone();
+                    async move {
+                        let user = body["messages"][1]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        prompts.lock().expect("prompts lock").push(user);
+                        let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let content = if n == 0 {
+                            "```sql\nSELECT password FROM sys_user WHERE tenant_id = 7\n```"
+                        } else {
+                            "```sql\nSELECT user_id FROM sys_user WHERE tenant_id = 7\n```"
+                        };
+                        axum::Json(serde_json::json!({
+                            "choices": [{ "message": { "content": content } }],
+                            "usage": {
+                                "prompt_tokens": 10,
+                                "completion_tokens": 5,
+                                "total_tokens": 15
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let svc = AiService::new(
+            db,
+            AiConfig {
+                enabled: true,
+                base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                api_key: "test-key".into(),
+                model: "test-model".into(),
+                allowed_tables: vec!["sys_user".into()],
+                timeout_secs: 10,
+                ..AiConfig::default()
+            },
+        );
+        let outcome = svc.chat("列出用户", 7, 1).await.expect("受控重写后应成功");
+        server.abort();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            outcome.sql.contains("SELECT user_id FROM sys_user"),
+            "最终 SQL 应来自第二次回答: {}",
+            outcome.sql
+        );
+        assert_eq!(outcome.rows.len(), 1, "应返回一条用户记录");
+        assert_eq!(
+            outcome.token_usage.map(|u| u.total_tokens),
+            Some(30),
+            "两次调用用量必须合并"
+        );
+        assert_eq!(outcome.accounted_tokens, 30);
+        let recorded = prompts.lock().expect("prompts lock");
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[1].contains("原问题：列出用户")
+                && recorded[1].contains("未通过安全校验")
+                && recorded[1].contains("上一次的输出"),
+            "重写提示词必须携带原问题、上次输出与守卫错误: {}",
+            recorded[1]
+        );
     }
 }

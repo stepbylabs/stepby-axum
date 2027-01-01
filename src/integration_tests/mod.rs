@@ -550,6 +550,15 @@ async fn build_isolated_state_with(
     ))
     .await
     .expect("钳制 sys.ai.* 配额配置失败");
+    // R6-U：语义层自由文本存独立表 ai_semantic_config（固定 id=1 单行；迁移/启动兜底
+    // 已建表插行），测试基线显式复位为空串，避免跨测试串语义配置。
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "UPDATE ai_semantic_config SET semantic_notes='', few_shot_examples='', \
+         prompt_template='', dict_mappings='' WHERE id=1",
+    ))
+    .await
+    .expect("钳制 AI 语义层配置失败");
     // 放大全局限流默认容量：并行测试共享全局内存令牌桶，默认 100/10s 易触发 429
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,

@@ -5,6 +5,9 @@
 //! 热键（sys_config，管理页可改热生效）存在且非空即覆盖：基础六键（enabled/provider/
 //! base_url/api_key/model/allowed_tables）+ R6-Q 配额四键（daily_request_limit/
 //! daily_token_limit/tenant_daily_request_limit/tenant_daily_token_limit）。
+//! R6-U 语义层四项（业务术语/few-shot/提示词模板/字典映射）是长自由文本，落独立表
+//! `ai_semantic_config`（固定 id=1 单行、TEXT 列），与 `sys.ai.*` 同一更新事务提交；
+//! 不塞入 `sys_config.config_value`（其列宽 varchar(255)，MySQL/PG 会拒绝长文本）。
 //!
 //! 安全：
 //! - api_key 信封加密存储（`seal_sensitive_value`，enc2: 前缀），读取时
@@ -34,6 +37,10 @@ const KEY_DAILY_REQUEST_LIMIT: &str = "sys.ai.daily_request_limit";
 const KEY_DAILY_TOKEN_LIMIT: &str = "sys.ai.daily_token_limit";
 const KEY_TENANT_DAILY_REQUEST_LIMIT: &str = "sys.ai.tenant_daily_request_limit";
 const KEY_TENANT_DAILY_TOKEN_LIMIT: &str = "sys.ai.tenant_daily_token_limit";
+use crate::ai::semantic::{
+    AiSemanticConfig, MAX_DICT_MAPPINGS_RAW_CHARS, MAX_FEW_SHOT_CHARS, MAX_PROMPT_TEMPLATE_CHARS,
+    MAX_SEMANTIC_NOTES_CHARS,
+};
 
 pub struct AiConfigService {
     pub db: Arc<sea_orm::DatabaseConnection>,
@@ -60,6 +67,11 @@ pub struct AiConfigMaskedVo {
     pub daily_token_limit: u64,
     pub tenant_daily_request_limit: u64,
     pub tenant_daily_token_limit: u64,
+    /// R6-U：语义层配置（空串 = 关闭对应增强；来自 `ai_semantic_config` 单行 id=1）
+    pub semantic_notes: String,
+    pub few_shot_examples: String,
+    pub prompt_template: String,
+    pub dict_mappings: String,
 }
 
 /// 管理页更新入参（api_key 为 None/空串 = 保留原值）
@@ -93,6 +105,19 @@ pub struct AiConfigUpdateDto {
     #[garde(skip)]
     #[serde(default)]
     pub tenant_daily_token_limit: Option<u64>,
+    /// R6-U 语义层四项（`None` = 不修改；`Some("")` = 清空关闭该增强；超长校验见 update）
+    #[garde(skip)]
+    #[serde(default)]
+    pub semantic_notes: Option<String>,
+    #[garde(skip)]
+    #[serde(default)]
+    pub few_shot_examples: Option<String>,
+    #[garde(skip)]
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[garde(skip)]
+    #[serde(default)]
+    pub dict_mappings: Option<String>,
 }
 
 impl AiConfigService {
@@ -229,10 +254,50 @@ impl AiConfigService {
         })
     }
 
+    /// R6-U：读取语义层配置（`ai_semantic_config` 固定 id=1 单行；缺失行按全空处理 =
+    /// 关闭全部增强，提示词逐字不变；列 NULL 按空串）。读取失败上抛（无法确认配置就
+    /// 不应带着未知语义去调模型）；配置只在 `chat` 构造 `AiService` 时注入。
+    pub async fn semantic_config(&self) -> Result<AiSemanticConfig, ServiceError> {
+        use sea_orm::ConnectionTrait;
+        let backend = self.db.get_database_backend();
+        let stmt = crate::common::sql_dialect::stmt(
+            backend,
+            "SELECT semantic_notes, few_shot_examples, prompt_template, dict_mappings \
+             FROM ai_semantic_config WHERE id = ?",
+            [1i32.into()],
+        );
+        let row = self
+            .db
+            .query_one_raw(stmt)
+            .await
+            .map_err(|e| ServiceError::internal("读取 AI 语义层配置失败").with_source(e))?;
+        let (notes, examples, template, mappings) = match row {
+            Some(r) => {
+                let read = |col: &str| -> Result<String, ServiceError> {
+                    let v: Option<String> = r.try_get("", col).map_err(|e| {
+                        ServiceError::internal("解析 AI 语义层配置失败").with_source(e)
+                    })?;
+                    Ok(v.unwrap_or_default())
+                };
+                (
+                    read("semantic_notes")?,
+                    read("few_shot_examples")?,
+                    read("prompt_template")?,
+                    read("dict_mappings")?,
+                )
+            }
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        Ok(AiSemanticConfig::bounded(
+            notes, examples, template, mappings,
+        ))
+    }
+
     /// 管理页回显（api_key 掩码）
     pub async fn masked(&self) -> Result<AiConfigMaskedVo, ServiceError> {
         let effective = self.get_effective().await?;
         let stored = self.raw(KEY_API_KEY).await?.unwrap_or_default();
+        let semantic = self.semantic_config().await?;
         let has_api_key = !stored.trim().is_empty() && !effective.api_key.is_empty();
         let api_key_masked = if effective.api_key.is_empty() {
             String::new()
@@ -251,6 +316,10 @@ impl AiConfigService {
             daily_token_limit: effective.daily_token_limit,
             tenant_daily_request_limit: effective.tenant_daily_request_limit,
             tenant_daily_token_limit: effective.tenant_daily_token_limit,
+            semantic_notes: semantic.semantic_notes,
+            few_shot_examples: semantic.few_shot_examples,
+            prompt_template: semantic.prompt_template,
+            dict_mappings: semantic.dict_mappings_raw,
         })
     }
 
@@ -287,6 +356,44 @@ impl AiConfigService {
                 "error.ai.allowed_table_invalid",
                 name = bad
             )));
+        }
+        // R6-U：语义层自由文本超长在写库前拒绝（不静默截断；上限与 ai::semantic 同源）
+        let semantic_specs = [
+            (
+                "semantic_notes",
+                dto.semantic_notes.as_deref(),
+                MAX_SEMANTIC_NOTES_CHARS,
+                "业务术语与指标口径",
+            ),
+            (
+                "few_shot_examples",
+                dto.few_shot_examples.as_deref(),
+                MAX_FEW_SHOT_CHARS,
+                "示例问法与 SQL",
+            ),
+            (
+                "prompt_template",
+                dto.prompt_template.as_deref(),
+                MAX_PROMPT_TEMPLATE_CHARS,
+                "提示词模板补充",
+            ),
+            (
+                "dict_mappings",
+                dto.dict_mappings.as_deref(),
+                MAX_DICT_MAPPINGS_RAW_CHARS,
+                "字典映射",
+            ),
+        ];
+        for (field, value, max, label) in semantic_specs {
+            if let Some(v) = value
+                && v.chars().count() > max
+            {
+                let msg = pick_owned(
+                    format!("语义层配置「{label}」超过 {max} 字上限"),
+                    format!("AI semantic config `{field}` exceeds {max} characters"),
+                );
+                return Err(ServiceError::bad_request(&msg));
+            }
         }
         // b336：六键收进**一个事务**（原为 6 次独立 UPDATE）。逐条写的两条实际后果：
         // ① 中途失败留下半应用配置（`enabled=true` 而 `base_url` 空 = 页面显示开着、
@@ -330,7 +437,41 @@ impl AiConfigService {
             pairs.push((KEY_TENANT_DAILY_TOKEN_LIMIT, v.to_string()));
         }
         let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        self.config_service.set_platform_values(&refs).await?;
+        // R6-U：仅在客户端显式提交语义层字段时更新 ai_semantic_config，并与 sys.ai.*
+        // 在同一事务提交（要么全落库要么全不落库；行缺失按错误回滚，不静默假成功）。
+        let mut sets: Vec<&str> = Vec::new();
+        let mut values: Vec<sea_orm::Value> = Vec::new();
+        for (value, col_sql) in [
+            (dto.semantic_notes.as_deref(), "semantic_notes = ?"),
+            (dto.few_shot_examples.as_deref(), "few_shot_examples = ?"),
+            (dto.prompt_template.as_deref(), "prompt_template = ?"),
+            (dto.dict_mappings.as_deref(), "dict_mappings = ?"),
+        ] {
+            if let Some(v) = value {
+                sets.push(col_sql);
+                values.push(v.trim().to_string().into());
+            }
+        }
+        let extra_stmt = if sets.is_empty() {
+            None
+        } else {
+            sets.push("update_by = 'system'");
+            sets.push("update_time = ?");
+            values.push(crate::common::datetime::now_naive().into());
+            values.push(1i32.into());
+            let backend = self.db.get_database_backend();
+            Some(crate::common::sql_dialect::stmt(
+                backend,
+                &format!(
+                    "UPDATE ai_semantic_config SET {} WHERE id = ?",
+                    sets.join(", ")
+                ),
+                values,
+            ))
+        };
+        self.config_service
+            .set_platform_values_with_stmt(&refs, extra_stmt)
+            .await?;
         // 热生效：失效 sys_config 缓存（cache-aside 下次读新值）。
         // 旁路语义：热键已写库，刷新失败不把"保存成功"变成 5xx（b105 收口假成功时拆出的两档）。
         self.config_service
@@ -529,7 +670,118 @@ fn draft_or_stored(stored: &str, draft: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{draft_or_stored, mask_api_key};
+    use super::{
+        AiConfig, AiConfigService, AiConfigUpdateDto, MAX_SEMANTIC_NOTES_CHARS, SysConfigService,
+        draft_or_stored, mask_api_key,
+    };
+    use crate::shared_store::{LocalStore, SharedStore};
+    use sea_orm::{ConnectionTrait, Database};
+    use sea_orm_migration::MigratorTrait;
+    use std::sync::Arc;
+
+    fn base_update_dto() -> AiConfigUpdateDto {
+        AiConfigUpdateDto {
+            enabled: true,
+            provider: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: None,
+            model: "gpt-4o-mini".into(),
+            allowed_tables: vec!["sys_user".into()],
+            daily_request_limit: None,
+            daily_token_limit: None,
+            tenant_daily_request_limit: None,
+            tenant_daily_token_limit: None,
+            semantic_notes: None,
+            few_shot_examples: None,
+            prompt_template: None,
+            dict_mappings: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_config_round_trips_with_long_text_and_update_is_atomic() {
+        let db = Arc::new(
+            Database::connect("sqlite::memory:")
+                .await
+                .expect("sqlite memory"),
+        );
+        migration::Migrator::up(db.as_ref(), None)
+            .await
+            .expect("migrator up");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new((*db).clone()));
+        let svc = AiConfigService::new(
+            db.clone(),
+            SysConfigService::new((*db).clone(), store),
+            AiConfig::default(),
+            "test-enc-key".into(),
+        );
+        // 超过 sys_config.config_value varchar(255) 的长文本必须能保存并原样回显
+        let long_notes = "订单口径=已完成订单金额合计；".repeat(30);
+        assert!(long_notes.chars().count() > 255);
+        let mut dto = base_update_dto();
+        dto.semantic_notes = Some(long_notes.clone());
+        dto.few_shot_examples = Some("问：用户总数 => SELECT COUNT(user_id) FROM sys_user".into());
+        dto.prompt_template = Some("优先使用 status 列判断账号是否可用。".into());
+        dto.dict_mappings = Some("sys_user.status=sys_normal_disable".into());
+        svc.update(&dto).await.expect("保存语义层配置");
+        let masked = svc.masked().await.expect("读取回显");
+        assert_eq!(masked.semantic_notes, long_notes);
+        assert_eq!(
+            masked.few_shot_examples,
+            "问：用户总数 => SELECT COUNT(user_id) FROM sys_user"
+        );
+        assert_eq!(masked.dict_mappings, "sys_user.status=sys_normal_disable");
+        let semantic = svc.semantic_config().await.expect("读取语义配置");
+        assert_eq!(semantic.semantic_notes, long_notes);
+        assert_eq!(
+            semantic.prompt_template,
+            "优先使用 status 列判断账号是否可用。"
+        );
+
+        // 未提交语义字段（None）的更新保留已存语义层值，只改基础配置
+        let mut partial = base_update_dto();
+        partial.model = "gpt-4o".into();
+        svc.update(&partial).await.expect("部分更新");
+        let masked2 = svc.masked().await.expect("再次回显");
+        assert_eq!(masked2.model, "gpt-4o");
+        assert_eq!(masked2.semantic_notes, long_notes, "None 不得清空语义层");
+
+        // 超限在写库前 400 拒绝，基础配置也不能被写入
+        let mut too_long = base_update_dto();
+        too_long.model = "should-not-save".into();
+        too_long.semantic_notes = Some("长".repeat(MAX_SEMANTIC_NOTES_CHARS + 1));
+        assert!(svc.update(&too_long).await.is_err(), "超限必须拒绝");
+        assert_eq!(
+            svc.masked().await.expect("回显").model,
+            "gpt-4o",
+            "校验失败不得留下半应用配置"
+        );
+
+        // 种子行缺失时附加语句受影响 0 行 → 整个事务回滚，sys.ai.model 不得被改
+        db.execute_unprepared("DELETE FROM ai_semantic_config WHERE id = 1")
+            .await
+            .expect("delete seed row");
+        let mut missing_row = base_update_dto();
+        missing_row.model = "rolled-back".into();
+        missing_row.semantic_notes = Some("x".into());
+        assert!(svc.update(&missing_row).await.is_err(), "缺行必须报错");
+        let backend = db.get_database_backend();
+        let row = db
+            .query_one_raw(crate::common::sql_dialect::stmt(
+                backend,
+                "SELECT config_value FROM sys_config WHERE tenant_id = ? AND config_key = ?",
+                [0i64.into(), "sys.ai.model".into()],
+            ))
+            .await
+            .expect("query model")
+            .expect("row exists");
+        let model: Option<String> = row.try_get("", "config_value").expect("decode model");
+        assert_eq!(
+            model.as_deref(),
+            Some("gpt-4o"),
+            "语义表写失败必须回滚 sys.ai.* 事务"
+        );
+    }
 
     #[test]
     fn api_key_mask_hides_short_keys_and_keeps_long_shape() {
