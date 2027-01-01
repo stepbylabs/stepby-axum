@@ -773,6 +773,16 @@ impl SysConfigService {
     /// JSON / Excel 导出明文直出，同一操作者两面口径自相矛盾（掩码仅剩 UI 装饰）。
     pub(crate) fn is_sensitive_key(key: &str) -> bool {
         let lower = key.to_ascii_lowercase();
+        // b699：AI 日 token 配额是**安全参数（阈值）**不是凭据；键名含 `token` 只是量纲。
+        // 掩成 `***` 会让参数页/导出无法读取"每日 token 上限是多少"（与限流阈值同口径，
+        // AGENTS C.9「安全参数必须保持可读」）。只按完整键名精确豁免，`sys.ai.api_key`、
+        // `sys.token_ttl` 等凭据/令牌族仍按原启发式脱敏。
+        if matches!(
+            lower.as_str(),
+            "sys.ai.daily_token_limit" | "sys.ai.tenant_daily_token_limit"
+        ) {
+            return false;
+        }
         lower.contains("secret")
             || lower.contains("password")
             || lower.contains("passwd")
@@ -1825,6 +1835,11 @@ mod tests {
             "sys.user.forceFirstLoginChangePwd",
             "sys.login.maxRetryCount",
             "sys.config.encryptionEnabled",
+            // b699：R6-Q AI 日配额阈值（含 `token` 量纲但不是凭据）必须可见可运维
+            "sys.ai.daily_token_limit",
+            "sys.ai.tenant_daily_token_limit",
+            "sys.ai.daily_request_limit",
+            "sys.ai.tenant_daily_request_limit",
         ] {
             assert!(
                 !SysConfigService::is_sensitive_key(k),

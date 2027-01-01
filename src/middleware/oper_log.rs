@@ -1003,7 +1003,18 @@ enum SensitiveKind {
 /// `idTokenAlg` 的值是 JWT 签名算法名（`RS256`）。审计里正是靠它排障"算法被悄悄改弱"，
 /// 而 `contains("token")` 会把它整值抹成 `***`——把排障信息毁掉同样是缺陷（C.9 的另一半）。
 /// 豁免必须是**精确名**：`idToken` 本身是凭据，要继续被抹。
-const NON_SECRET_EXACT_NAMES: &[&str] = &["idtokenalg"];
+///
+/// b699：`dailyTokenLimit` / `tenantDailyTokenLimit`（以及 snake_case 落库键形态）是
+/// R6-Q AI 日 token 配额**阈值**，不是 token 凭据；`contains("token")` 曾把配额改动
+/// 抹成 `***`，使审计无法回答"谁把每日 token 上限从 5 万调到 100 万"——安全参数
+/// 必须保持可读（与限流阈值同口径）。只豁免精确名，不放松任何凭据键。
+const NON_SECRET_EXACT_NAMES: &[&str] = &[
+    "idtokenalg",
+    "dailytokenlimit",
+    "tenantdailytokenlimit",
+    "daily_token_limit",
+    "tenant_daily_token_limit",
+];
 
 /// 判断字段名是否为敏感字段，并给出脱敏类别
 ///
@@ -2204,6 +2215,33 @@ mod tests {
         assert!(
             out.contains("RS256"),
             "`idTokenAlg` 的值是算法名不是凭据，不得误伤: {out}"
+        );
+    }
+
+    /// b699 行为面：AI 日 token 配额是安全参数（阈值），审计必须能读出改动前后值；
+    /// 同形凭据键仍须整值抹掉（`contains("token")` 不得因豁免被整体放松）。
+    #[test]
+    fn quota_token_limits_are_readable_while_token_credentials_stay_masked() {
+        let param = r#"{"dailyTokenLimit":1000000,"tenantDailyTokenLimit":5000000,"dailyRequestLimit":100,"daily_token_limit":1000000,"tenant_daily_token_limit":5000000,"accessToken":"tok-PLAINTEXT","refresh_token":"refresh-PLAINTEXT"}"#;
+        let out = sanitize_param(param.to_string());
+        for kept in [
+            "1000000",
+            "5000000",
+            "dailyTokenLimit",
+            "tenantDailyTokenLimit",
+        ] {
+            assert!(
+                out.contains(kept),
+                "配额阈值字段 `{kept}` 是安全参数，不得脱敏，实际: {out}"
+            );
+        }
+        assert!(
+            !out.contains("tok-PLAINTEXT"),
+            "accessToken 必须抹掉: {out}"
+        );
+        assert!(
+            !out.contains("refresh-PLAINTEXT"),
+            "refresh_token 必须抹掉: {out}"
         );
     }
 
