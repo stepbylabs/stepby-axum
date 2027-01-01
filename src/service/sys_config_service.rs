@@ -2411,18 +2411,40 @@ mod tests {
             "delete_configs 必须走带延迟二次删除的统一缓存失效"
         );
 
-        let platform = body("set_platform_values");
+        // b700：平台键写入实体收敛到 `set_platform_values_with_stmt`（`set_platform_values`
+        // 仍是唯一对外入口，只做 extra=None 委托）。锁必须盯真实实现而非包装函数：
+        // 包装不得绕过实体，实体内部必须维持「写闸 → 事务 → 缓存失效」顺序，
+        // 且同事务附加语句必须在事务闭包内执行、0 行按错误回滚。
+        let platform_entry = body("set_platform_values");
+        assert!(
+            platform_entry.contains("self.set_platform_values_with_stmt(pairs, None)"),
+            "set_platform_values 必须委托 set_platform_values_with_stmt(pairs, None)"
+        );
+        let platform = body("set_platform_values_with_stmt");
         let g = platform
             .find(guard)
-            .expect("set_platform_values 必须共用配置写闸");
+            .expect("set_platform_values_with_stmt 必须共用配置写闸");
         let tx = platform
             .find("db.transaction::<")
-            .expect("set_platform_values 需有事务锚点");
-        assert!(g < tx, "set_platform_values 抢闸必须早于事务");
+            .expect("set_platform_values_with_stmt 需有事务锚点");
+        assert!(g < tx, "set_platform_values_with_stmt 抢闸必须早于事务");
+        let tx_done = platform
+            .find("})\n        .await\n        .map_err")
+            .expect("set_platform_values_with_stmt 需有事务提交边界");
+        let run_extra = platform
+            .find("txn.execute_raw(stmt)")
+            .expect("set_platform_values_with_stmt 需在同事务执行附加语句");
+        let row_check = platform
+            .find("res.rows_affected() == 0")
+            .expect("set_platform_values_with_stmt 附加语句 0 行必须报错回滚");
         assert!(
-            platform.contains("del_cache_keys(&cache_keys)"),
-            "set_platform_values 提交后必须精确失效平台默认层缓存"
+            tx < run_extra && run_extra < row_check && row_check < tx_done,
+            "附加语句必须在事务闭包内执行且影响 0 行按错误回滚"
         );
+        let invalidate = platform
+            .find("del_cache_keys(&cache_keys)")
+            .expect("set_platform_values_with_stmt 提交后必须精确失效平台默认层缓存");
+        assert!(tx_done < invalidate, "平台默认层缓存失效必须在事务提交之后");
 
         let wg = include_str!("../common/write_guard.rs");
         assert!(wg.contains("pub fn config_write_key() -> String"));
