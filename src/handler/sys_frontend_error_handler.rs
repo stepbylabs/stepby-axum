@@ -230,6 +230,15 @@ pub struct FrontendErrorStatsQuery {
     /// 互相打脸。统计与列表必须吃**同一份**来源谓词（含两者的冲突语义，见
     /// [`crate::service::sys_frontend_error_service::SourceScope`]）。
     pub source: Option<String>,
+    /// 级别筛选（与列表 `level` 同参数名）；b707：统计必须跟随列表的全部筛选维度。
+    pub level: Option<String>,
+    /// 错误名模糊筛选（与列表 `name` 同参数名、同一 LIKE 转义口径）。
+    pub name: Option<String>,
+    /// 设备类型筛选（mobile / tablet / desktop，与列表 `deviceType` 同参数）。
+    pub device_type: Option<String>,
+    /// 显式按租户筛选（与列表 `tenantId` 同参数）；平台管理员筛选某租户时
+    /// 列表与统计必须同口径，租户操作者手工传他租户仍被 `tenant_scope` 相与为空集。
+    pub tenant_id: Option<i64>,
 }
 
 /// GET /monitor/frontendError/stats
@@ -239,7 +248,13 @@ pub struct FrontendErrorStatsQuery {
     params(
         ("days" = Option<i64>, Query, description = "每日趋势统计天数（默认 30；与区间二选一）"),
         ("beginTime" = Option<String>, Query, description = "统计区间起点（与 endTime 成对）"),
-        ("endTime" = Option<String>, Query, description = "统计区间终点（含当天整天）")
+        ("endTime" = Option<String>, Query, description = "统计区间终点（含当天整天）"),
+        ("source" = Option<String>, Query, description = "来源筛选（与列表同口径，包含优先）"),
+        ("excludeSource" = Option<String>, Query, description = "排除来源列表（逗号分隔）"),
+        ("level" = Option<String>, Query, description = "级别筛选（与列表同口径）"),
+        ("name" = Option<String>, Query, description = "错误名模糊筛选（与列表同口径）"),
+        ("deviceType" = Option<String>, Query, description = "设备类型筛选（与列表同口径）"),
+        ("tenantId" = Option<i64>, Query, description = "显式按租户筛选（与列表同口径，只能收窄）")
     ),
     responses(
         (status = 200, description = "查询成功", body = AjaxResult<FrontendErrorStatsVo>),
@@ -292,10 +307,16 @@ pub async fn stats(
     let vo = state
         .frontend_error_service
         .get_stats(
-            days,
-            range,
-            params.source.as_deref(),
-            params.exclude_source.as_deref(),
+            crate::service::sys_frontend_error_service::FrontendErrorStatsParams {
+                days,
+                range,
+                level: params.level,
+                source: params.source,
+                exclude_source: params.exclude_source,
+                name: params.name,
+                device_type: params.device_type,
+                tenant_id: params.tenant_id,
+            },
             tenant_scope,
         )
         .await?;

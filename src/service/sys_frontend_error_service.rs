@@ -20,7 +20,7 @@ use crate::entity::sys_frontend_error::{
     ActiveModel as FrontendErrorActiveModel, Column as FrontendErrorColumn,
     Model as FrontendErrorModel,
 };
-use crate::repository::sys_frontend_error::SysFrontendErrorRepository;
+use crate::repository::sys_frontend_error::{FrontendErrorFilter, SysFrontendErrorRepository};
 
 // ==================== 字段长度上限（防前端上报超大内容撑爆库） ====================
 
@@ -255,6 +255,22 @@ impl From<&FrontendErrorQueryDto> for PageDomain {
         page.sanitize_order_fields();
         page
     }
+}
+
+/// 概览统计的完整过滤参数（b707）。
+///
+/// 必须覆盖列表页的所有筛选维度：此前统计只吃时间 + 来源，页面上的
+/// 租户筛选、级别、设备类型、错误名只作用于列表，造成同屏上下口径分裂。
+#[derive(Debug, Clone, Default)]
+pub struct FrontendErrorStatsParams {
+    pub days: i64,
+    pub range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
+    pub level: Option<String>,
+    pub source: Option<String>,
+    pub exclude_source: Option<String>,
+    pub name: Option<String>,
+    pub device_type: Option<String>,
+    pub tenant_id: Option<i64>,
 }
 
 /// 概览统计响应
@@ -505,22 +521,20 @@ impl SysFrontendErrorService {
         // 来源维的唯一裁决点（`source` 与 `excludeSource` 的冲突语义见 `SourceScope`）。
         // 列表与统计都从它出发 ⇒ 两个面结构上不可能再各写一套口径。
         let scope = SourceScope::resolve(query.source.as_deref(), query.exclude_source.as_deref());
+        let filter = FrontendErrorFilter {
+            level: query.level,
+            source: scope.include,
+            exclude_source: scope.exclude,
+            name: query.name,
+            device_type: query.device_type,
+            begin_time: begin,
+            end_time: end,
+            tenant_scope,
+            tenant_filter: query.tenant_id,
+        };
         let (rows, total) = self
             .repo
-            .find_page_filtered(
-                page.offset(),
-                page.limit(),
-                query.level.as_deref(),
-                scope.include.as_deref(),
-                scope.exclude.as_deref(),
-                query.name.as_deref(),
-                query.device_type.as_deref(),
-                begin,
-                end,
-                tenant_scope,
-                query.tenant_id,
-                sort,
-            )
+            .find_page_filtered(page.offset(), page.limit(), &filter, sort)
             .await?;
         Ok((rows, total))
     }
@@ -652,23 +666,20 @@ impl SysFrontendErrorService {
         Ok(result.rows_affected)
     }
 
-    /// 概览统计：来源分布 + 每日条数（**同一窗口、同一来源口径**）
+    /// 概览统计：来源分布 + 每日条数（**与列表同一过滤口径**）
     ///
     /// `range = Some((begin, end))`：跟随页面列表的时间筛选（b338，结束时间含当天整天）；
     /// `None`：最近 `days` 天（从今天往前推，含今天）。
     /// `tenant_scope`：租户操作者 → `Some(tid)` 仅统计本租户；平台 → `None` 全量。
-    /// `exclude_source`（b450）：与列表查询**同一个**来源排除集合。此前统计侧不看这个
-    /// 参数，页面默认排除 `vital` 后，列表只剩异常、上方"来源分布"却只有 `vital` 一柱
-    /// （真机取证 `bySource=[{vital:6920}]` vs `list total=0`）——同屏两个数字互相打脸。
+    /// 其余过滤维度（来源、级别、设备类型、错误名、显式租户）全部经同一个
+    /// [`FrontendErrorFilter`] 下发到 `stats_by_source` 与 `stats_daily_errors`，
+    /// 与 `get_page` 共用谓词构造（b707：补齐此前只有列表生效的筛选维度）。
     pub async fn get_stats(
         &self,
-        days: i64,
-        range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
-        source: Option<&str>,
-        exclude_source: Option<&str>,
+        params: FrontendErrorStatsParams,
         tenant_scope: Option<i64>,
     ) -> Result<FrontendErrorStatsVo, ServiceError> {
-        let (begin, end) = match range {
+        let (begin, end) = match params.range {
             Some((begin, end)) => {
                 // 跨度上限 366 天：日报表按月/季看足够，再大就变成全量扫描（本端点无分页）
                 if begin > end || (end.date() - begin.date()).num_days() >= 366 {
@@ -683,7 +694,7 @@ impl SysFrontendErrorService {
                 // +08 部署下窗口是「北京 08:00 … 次日 08:00」，与用户按"最近 N 天"筛出的
                 // 行数差一段；终点也从 `today 23:59:59`（UTC 解释）改成"本地明天零点前 1 秒"。
                 let today = crate::common::datetime::today_local();
-                let start = today - chrono::Duration::days(days.clamp(1, 365) - 1);
+                let start = today - chrono::Duration::days(params.days.clamp(1, 365) - 1);
                 let begin = crate::common::datetime::local_day_start_utc(start)
                     .unwrap_or_else(|| start.and_time(chrono::NaiveTime::MIN));
                 let end =
@@ -700,29 +711,29 @@ impl SysFrontendErrorService {
         };
         // 来源维的唯一裁决点（与 `get_page` 同一处）：两个子查询共用同一份结果，
         // 各算一次就会出现「分布排了 vital、趋势没排」这类第三条口径。
-        let scope = SourceScope::resolve(source, exclude_source);
+        let scope =
+            SourceScope::resolve(params.source.as_deref(), params.exclude_source.as_deref());
+        let filter = FrontendErrorFilter {
+            level: params.level,
+            source: scope.include,
+            exclude_source: scope.exclude,
+            name: params.name,
+            device_type: params.device_type,
+            begin_time: Some(begin),
+            end_time: Some(end),
+            tenant_scope,
+            tenant_filter: params.tenant_id,
+        };
         let by_source = self
             .repo
-            .stats_by_source(
-                begin,
-                end,
-                scope.include.as_deref(),
-                scope.exclude.as_deref(),
-                tenant_scope,
-            )
+            .stats_by_source(&filter)
             .await?
             .into_iter()
             .map(|(source, count)| SourceCount { source, count })
             .collect();
         let daily = self
             .repo
-            .stats_daily_errors(
-                begin,
-                end,
-                scope.include.as_deref(),
-                scope.exclude.as_deref(),
-                tenant_scope,
-            )
+            .stats_daily_errors(&filter)
             .await?
             .into_iter()
             .map(|(date, count)| DailyErrorCount { date, count })

@@ -52,6 +52,22 @@ fn auth_json_request(
     req
 }
 
+/// 构造间隔统计参数（b707：用完整过滤结构体，避免长位置参数表）。
+fn stats_params(
+    days: i64,
+    range: Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)>,
+    source: Option<&str>,
+    exclude_source: Option<&str>,
+) -> crate::service::sys_frontend_error_service::FrontendErrorStatsParams {
+    crate::service::sys_frontend_error_service::FrontendErrorStatsParams {
+        days,
+        range,
+        source: source.map(str::to_string),
+        exclude_source: exclude_source.map(str::to_string),
+        ..Default::default()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_frontend_error_chain() {
     let ctx = TestContext::new().await;
@@ -453,7 +469,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let vo = ctx
         .state
         .frontend_error_service
-        .get_stats(7, Some((begin, end)), None, None, None)
+        .get_stats(stats_params(7, Some((begin, end)), None, None), None)
         .await
         .expect("区间统计");
     let total: i64 = vo.by_source.iter().map(|s| s.count).sum();
@@ -485,7 +501,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let err = ctx
         .state
         .frontend_error_service
-        .get_stats(7, Some((end, begin)), None, None, None)
+        .get_stats(stats_params(7, Some((end, begin)), None, None), None)
         .await
         .expect_err("倒挂区间必须拒");
     assert_eq!(err.code, 400, "{err:?}");
@@ -494,7 +510,7 @@ async fn it_stats_window_follows_explicit_range_and_by_source_uses_same_window()
     let vo7 = ctx
         .state
         .frontend_error_service
-        .get_stats(7, None, None, None, None)
+        .get_stats(stats_params(7, None, None, None), None)
         .await
         .expect("默认窗口");
     assert_eq!(vo7.daily.len(), 7, "默认窗口必须是 7 天: {vo7:?}");
@@ -590,7 +606,10 @@ async fn it_source_include_wins_over_exclude_on_real_queries() {
 
     // ---- ③ 统计：必须认 source（b450 只修了 excludeSource，漏了这一半）----
     let vo = svc
-        .get_stats(365 * 4, None, Some("vital"), Some("vital"), None)
+        .get_stats(
+            stats_params(365 * 4, None, Some("vital"), Some("vital")),
+            None,
+        )
         .await
         .expect("统计（冲突参数）");
     assert_eq!(
@@ -611,12 +630,193 @@ async fn it_source_include_wins_over_exclude_on_real_queries() {
 
     // ---- ④ 反向控制组：统计不带 source 时必须是多来源 ----
     let vo_all = svc
-        .get_stats(365 * 4, None, None, None, None)
+        .get_stats(stats_params(365 * 4, None, None, None), None)
         .await
         .expect("统计（无筛选）");
     let sources: Vec<&str> = vo_all.by_source.iter().map(|s| s.source.as_str()).collect();
     assert!(
         sources.contains(&"vital") && sources.contains(&"vue"),
         "不带 source 时必须列出全部来源（否则 ③ 的断言可能恒真）: {sources:?}"
+    );
+}
+
+/// b707：统计必须跟随列表的**全部**筛选维度（租户 / 级别 / 设备类型 / 错误名），
+/// 且租户可见范围与显式 `tenantId` 仍按相与收敛（租户操作者不能借统计越权探测）。
+///
+/// 立案：统计此前只认时间 + 来源 + `tenant_scope`；平台管理员在页面上选中某租户、
+/// 某级别或某设备后，列表已收窄而统计卡片仍按全量口径画图 —— 同屏两套数字。
+/// 这里在真实数据库/真实 SQL 上对账 `list.total == Σ stats.by_source == Σ stats.daily`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_stats_follow_every_list_filter_and_tenant_scope() {
+    use crate::service::sys_frontend_error_service::{
+        FrontendErrorQueryDto, FrontendErrorStatsParams,
+    };
+    use sea_orm::ConnectionTrait;
+
+    let ctx = TestContext::new().await;
+    // tenant=1：vue/error/mobile/含字面 % (x1)、vue/error/mobile/50X（LIKE 转义对照组）、
+    //            vue/warning/desktop（级别+设备对照组）、global/error/mobile 但窗口外；
+    // tenant=2：vue/error/mobile/含字面 %（显式租户筛选对照组）。
+    for (tenant, level, source, name, device, ts) in [
+        (
+            1,
+            "error",
+            "vue",
+            "it_707_50%_boom",
+            "mobile",
+            "2026-06-01 06:00:00",
+        ),
+        (
+            1,
+            "error",
+            "vue",
+            "it_707_50X_boom",
+            "mobile",
+            "2026-06-01 06:05:00",
+        ),
+        (
+            1,
+            "warning",
+            "vue",
+            "it_707_50%_boom",
+            "desktop",
+            "2026-06-01 06:10:00",
+        ),
+        (
+            1,
+            "error",
+            "global",
+            "it_707_50%_boom",
+            "mobile",
+            "2026-05-31 06:00:00",
+        ),
+        (
+            2,
+            "error",
+            "vue",
+            "it_707_50%_boom",
+            "mobile",
+            "2026-06-01 06:20:00",
+        ),
+    ] {
+        ctx.state
+            .db
+            .execute_unprepared(&format!(
+                "INSERT INTO sys_frontend_error \
+                 (tenant_id, level, source, name, device_type, create_time) \
+                 VALUES ({tenant}, '{level}', '{source}', '{name}', '{device}', '{ts}')"
+            ))
+            .await
+            .expect("插入前端错误行");
+    }
+
+    let svc = &ctx.state.frontend_error_service;
+    let list_and_stats = |tenant_id: Option<i64>, tenant_scope: Option<i64>| {
+        let svc = svc.clone();
+        async move {
+            let dto = FrontendErrorQueryDto {
+                page_num: 1,
+                page_size: 100,
+                order_by_column: None,
+                is_asc: None,
+                level: Some("error".to_string()),
+                source: None,
+                exclude_source: None,
+                name: Some("it_707_50%".to_string()),
+                device_type: Some("mobile".to_string()),
+                begin_time: Some("2026-06-01 00:00:00".to_string()),
+                end_time: Some("2026-06-01 23:59:59".to_string()),
+                tenant_id,
+            };
+            let (_, total) = svc.get_page(dto, tenant_scope).await.expect("列表查询");
+            let stats = svc
+                .get_stats(
+                    FrontendErrorStatsParams {
+                        days: 7,
+                        range: Some((
+                            chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+                                .expect("日期")
+                                .and_hms_opt(0, 0, 0)
+                                .expect("时刻"),
+                            chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
+                                .expect("日期")
+                                .and_hms_opt(23, 59, 59)
+                                .expect("时刻"),
+                        )),
+                        level: Some("error".to_string()),
+                        source: None,
+                        exclude_source: None,
+                        name: Some("it_707_50%".to_string()),
+                        device_type: Some("mobile".to_string()),
+                        tenant_id,
+                    },
+                    tenant_scope,
+                )
+                .await
+                .expect("统计查询");
+            let stats_total: i64 = stats.by_source.iter().map(|s| s.count).sum();
+            let daily_total: i64 = stats.daily.iter().map(|d| d.count).sum();
+            (total, stats_total, daily_total, stats)
+        }
+    };
+
+    // ① 无租户筛选：命中 tenant1 + tenant2 两条（window 内、error、mobile、含字面 %）
+    let (list, by_src, daily, stats) = list_and_stats(None, None).await;
+    assert_eq!(
+        (list, by_src, daily),
+        (2, 2, 2),
+        "三处口径必须一致: {stats:?}"
+    );
+    assert_eq!(
+        stats
+            .by_source
+            .iter()
+            .find(|s| s.source == "vue")
+            .map(|s| s.count),
+        Some(2),
+        "LIKE 必须把 % 当字面量（50X 对照组不得计入）: {stats:?}"
+    );
+
+    // ② 显式按租户筛选：平台只看 tenant=1 ⇒ 列表与统计都只剩 1 条
+    let (list, by_src, daily, _) = list_and_stats(Some(1), None).await;
+    assert_eq!(
+        (list, by_src, daily),
+        (1, 1, 1),
+        "显式租户筛选必须同时收窄列表与统计"
+    );
+
+    // ③ 租户操作者（scope=1）手工传 tenantId=2 ⇒ 视图与统计都为空，不能越权探测他租户
+    let (list, by_src, daily, stats) = list_and_stats(Some(2), Some(1)).await;
+    assert_eq!(
+        (list, by_src, daily),
+        (0, 0, 0),
+        "跨租户筛选必须相与为空集: {stats:?}"
+    );
+    assert!(
+        stats.daily.iter().all(|d| d.count == 0),
+        "趋势也必须为零: {stats:?}"
+    );
+
+    // ④ HTTP 端到端：查询参数必须真的被 handler 接收并下发到同一过滤链
+    let v = ctx
+        .get_json(
+            "/monitor/frontendError/stats?level=error&deviceType=mobile&name=it_707_50%25&tenantId=1\
+             &beginTime=2026-06-01%2000:00:00&endTime=2026-06-01%2023:59:59",
+        )
+        .await;
+    ctx.assert_ok(&v);
+    let data = &v["data"];
+    let http_by_source: i64 = data["bySource"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|s| s["count"].as_i64()).sum())
+        .unwrap_or(-1);
+    let http_daily: i64 = data["daily"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|d| d["count"].as_i64()).sum())
+        .unwrap_or(-1);
+    assert_eq!(
+        (http_by_source, http_daily),
+        (1, 1),
+        "HTTP 统计必须按 tenantId/level/deviceType/name 收窄到 1 条: {v}"
     );
 }
