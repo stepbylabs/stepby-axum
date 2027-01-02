@@ -1255,7 +1255,8 @@ impl SysJobService {
     pub const JOB_STATS_DEFAULT_DAYS: u32 = 7;
     /// 运行报表窗口上限天数（防一次性聚合过大窗口）
     pub const JOB_STATS_MAX_DAYS: u32 = 30;
-    /// 报表数据源行数上界（防失控表拖垮接口；截断时响应 truncated=true 提示缩小窗口/先清日志）
+    /// 报表数据源行数上界（防失控表拖垮接口；超过上界时仅聚合最近 200000 行并置
+    /// truncated=true 提示缩小窗口/先清日志；恰好等于上界不算截断）
     const JOB_STATS_MAX_ROWS: u64 = 200_000;
 
     /// 定时任务运行统计报表（G-09：成功率趋势 / 耗时分布 / 失败 TOP 的数据源）
@@ -1293,11 +1294,17 @@ impl SysJobService {
         )
         .ok_or_else(|| ServiceError::bad_request(&crate::tr!("error.job.stats_window_parse")))?;
 
-        let rows = self
+        // b708：多取 1 行用于**精确**判定截断（恰好等于上界不是截断），且仓储按
+        // 最新优先返回——截断时保留最近 max_rows 条而不是最旧的一批。
+        let mut rows = self
             .job_log_repo
-            .find_window_for_stats(begin_utc, Self::JOB_STATS_MAX_ROWS, tenant_scope)
+            .find_window_for_stats(
+                begin_utc,
+                Self::JOB_STATS_MAX_ROWS.saturating_add(1),
+                tenant_scope,
+            )
             .await?;
-        let truncated = rows.len() as u64 >= Self::JOB_STATS_MAX_ROWS;
+        let truncated = cap_job_stats_rows(&mut rows, Self::JOB_STATS_MAX_ROWS);
         let mut vo = aggregate_job_stats(rows, days, today_local);
         vo.truncated = truncated;
         Ok(vo)
@@ -1459,12 +1466,27 @@ pub struct JobLogStatsVo {
     pub avg_ms: u64,
     /// 最大单次耗时 ms（仅 duration_ms 非 NULL 行；无样本为 0）
     pub max_ms: u64,
-    /// 行数截断标记：数据源达到行数上界时为 true（提示缩小窗口或先清理历史日志）
+    /// 行数截断标记：窗口内行数**超过**行数上界（仅聚合最近 200000 行）时为 true
+    /// （提示缩小窗口或先清理历史日志）
     pub truncated: bool,
     /// 按天序列（含空天补零，窗口完整连续）
     pub daily: Vec<JobStatsDailyVo>,
     /// 失败 TOP 10（按失败次数降序）
     pub top_failures: Vec<JobFailureTopVo>,
+}
+
+/// 纯函数：按上界截断报表数据源并返回是否真的超出上界（b708）。
+///
+/// 调用方多取 1 行用于精确判定：`len == max_rows` 表示恰好取完窗口内全部行，
+/// 不是截断；`len > max_rows` 才截断到上界并返回 true。仓储已按最新优先排序，
+/// 因此截断丢弃的是最早的行。
+fn cap_job_stats_rows(rows: &mut Vec<SysJobLogModel>, max_rows: u64) -> bool {
+    if rows.len() as u64 > max_rows {
+        rows.truncate(max_rows as usize);
+        true
+    } else {
+        false
+    }
 }
 
 /// 纯函数：把窗口内调度日志行按本地日期分桶聚合（G-09）
@@ -1691,6 +1713,24 @@ mod job_stats_tests {
         assert_eq!(rate_percent(1, 3), 33.3);
         assert_eq!(rate_percent(2, 3), 66.7);
         assert_eq!(rate_percent(3, 3), 100.0);
+    }
+
+    /// b708：截断判定边界——恰等于上界不是截断（不再误报 truncated），
+    /// 超出 1 行才截断并保留列表头部的**最新**行（仓储按最新优先返回）。
+    #[test]
+    fn test_cap_job_stats_rows_exact_boundary_and_truncation() {
+        let now = chrono::Utc::now().naive_utc();
+        let make = |name: &str| log_row(name, "0", Some(1), Some(now));
+
+        let mut exact = vec![make("newest"), make("older")];
+        assert!(!cap_job_stats_rows(&mut exact, 2), "恰等于上界不得误报截断");
+        assert_eq!(exact.len(), 2);
+
+        let mut over = vec![make("newest"), make("middle"), make("oldest")];
+        assert!(cap_job_stats_rows(&mut over, 2), "超出上界必须报截断");
+        assert_eq!(over.len(), 2);
+        assert_eq!(over[0].job_name, "newest", "截断必须丢弃尾部较旧的行");
+        assert_eq!(over[1].job_name, "middle");
     }
 }
 

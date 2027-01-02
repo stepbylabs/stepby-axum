@@ -168,13 +168,19 @@ impl SysJobLogRepository {
         query.exec(self.base.db()).await
     }
 
-    /// G-09 运行报表：窗口内调度日志行（应用层聚合的数据源）
+    /// G-09 运行报表：窗口内**最近** `max_rows` 条调度日志（应用层聚合的数据源）
     ///
     /// 只取报表聚合所需列的完整 Model（ORM Select 语义），窗口过滤在 DB 侧完成
     /// （`create_time >= begin`），聚合在应用层按 UTC 日期分桶——刻意不做 SQL
     /// `GROUP BY date(...)`：三方言日期函数分叉（SQLite `date()` / MySQL `DATE()` /
     /// PostgreSQL `date_trunc`），应用层聚合零方言差异且单测友好；窗口由调用方
     /// 限制（days ≤ 30），行数有上界保护（`max_rows` 截断，防失控表拖垮报表接口）。
+    ///
+    /// 截断方向（b708）：必须按 `create_time DESC, job_log_id DESC` 取**最新**的
+    /// `max_rows` 条。此前是 `ORDER BY create_time ASC LIMIT max_rows`——窗口内超过
+    /// 上界时留下的是最旧的一批、把最近几天的运行全部丢出统计，界面却只在底部提示
+    /// "已达上界"，顶部"总执行/成功率/今日趋势"看起来像任务最近没跑。同毫秒并列
+    /// 时以主键倒序兜底，保证截断集合确定。
     ///
     /// 多租户：tenant_scope=Some(tid) 仅本租户；None（平台 0）不过滤。
     pub async fn find_window_for_stats(
@@ -188,7 +194,8 @@ impl SysJobLogRepository {
             query = query.filter(Column::TenantId.eq(t));
         }
         query
-            .order_by_asc(Column::CreateTime)
+            .order_by_desc(Column::CreateTime)
+            .order_by_desc(Column::JobLogId)
             .limit(max_rows)
             .all(self.base.db())
             .await
@@ -271,6 +278,37 @@ mod delete_older_than_tests {
         let survivors = SysJobLog::find().all(&db).await.unwrap();
         assert_eq!(survivors.len(), 1);
         assert_eq!(survivors[0].tenant_id, 2, "租户 2 的行必须幸存");
+    }
+
+    /// b708 行为判据（真实迁移 schema + 真实 DB）：报表数据源触发行数上界时
+    /// 必须保留**最新**的 `max_rows` 条（而不是最旧的一批），且租户谓词同时生效。
+    ///
+    /// 旧实现 `order_by_asc(CreateTime).limit(max_rows)` 会在超限窗口里把最近
+    /// 几天的运行全部丢出报表，页面顶部"总执行/成功率"看起来像任务停了。
+    #[tokio::test]
+    async fn stats_window_keeps_newest_rows_when_capped_and_scoped() {
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .unwrap();
+        let repo = SysJobLogRepository::new(db.clone());
+
+        let now = chrono::Utc::now().naive_utc();
+        seed(&db, 1, 1, now - chrono::Duration::days(3)).await;
+        seed(&db, 2, 1, now - chrono::Duration::days(2)).await;
+        seed(&db, 3, 1, now - chrono::Duration::days(1)).await;
+        // 他租户更新的一行：既不能被租户 1 读到，也不能占租户 1 的上界名额
+        seed(&db, 4, 2, now).await;
+
+        let rows = repo
+            .find_window_for_stats(now - chrono::Duration::days(7), 2, Some(1))
+            .await
+            .unwrap();
+        let ids: Vec<i64> = rows.iter().map(|m| m.job_log_id).collect();
+        assert_eq!(
+            ids,
+            vec![3, 2],
+            "截断必须保留租户 1 最新的两行（最新优先），旧行与他租户行都不得入内"
+        );
     }
 
     /// b397 形状锁：清理轮必须包含 job_log 分支且复用同一 retention_days。
