@@ -156,6 +156,33 @@ async fn test_global_search_config_matches_effective_view() {
         .insert(&ctx.state.db)
         .await
         .expect("插入租户同名配置失败");
+    // b711：同 key 被租户覆盖后，平台旧名不得再被搜出来（覆盖判据取本租户全部 key，
+    // 不能只看本次命中的 own 行）。
+    mk(0, "it_b711_shadow_key", "b711 独有平台旧名", "1")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入平台被覆盖旧名配置失败");
+    mk(TID, "it_b711_shadow_key", "b711 租户新显示名", "0")
+        .insert(&ctx.state.db)
+        .await
+        .expect("插入租户覆盖配置失败");
+
+    let shadowed = global_search(
+        &ctx.state.db,
+        &[SearchDomain::Config],
+        Some(TID),
+        "独有平台旧名",
+    )
+    .await
+    .expect("被覆盖旧名搜索失败");
+    assert!(
+        shadowed.is_empty(),
+        "被租户覆盖的平台旧名不得出现在租户搜索结果，实际: {:?}",
+        shadowed
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect::<Vec<_>>()
+    );
 
     let items = global_search(&ctx.state.db, &[SearchDomain::Config], Some(TID), "it_b271")
         .await

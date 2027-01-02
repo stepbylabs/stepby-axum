@@ -214,20 +214,29 @@ impl SysUserPrefRepository {
         self.find_alive_role_ids(tenant_id, &role_ids).await
     }
 
-    /// b635：共享目标候选用户列表（同租户启用存活用户，按 user_id 升序，限量）。
+    /// b635/b711：共享目标候选用户列表（同租户启用存活用户，按 user_id 升序，限量）。
+    ///
+    /// `exclude_user_id` 必须在 SQL `limit` 之前生效：旧实现先取前 `limit` 条再由调用方
+    /// 在内存里剔掉当前用户，活跃用户恰好超过上限且调用者在窗口内时会少返回 1 条并漏掉
+    /// 第 `limit + 1` 个合法候选。
     pub async fn list_enabled_share_users(
         &self,
         tenant_id: i64,
+        exclude_user_id: Option<i64>,
         limit: u64,
     ) -> Result<Vec<(i64, String, String)>, DbErr> {
-        UserEntity::find()
+        let mut query = UserEntity::find()
             .select_only()
             .column(UserColumn::UserId)
             .column(UserColumn::UserName)
             .column(UserColumn::NickName)
             .filter(UserColumn::TenantId.eq(tenant_id))
             .filter(user_alive_condition())
-            .filter(UserColumn::Status.eq("0"))
+            .filter(UserColumn::Status.eq("0"));
+        if let Some(exclude_user_id) = exclude_user_id {
+            query = query.filter(UserColumn::UserId.ne(exclude_user_id));
+        }
+        query
             .order_by_asc(UserColumn::UserId)
             .limit(limit)
             .into_tuple::<(i64, String, String)>()

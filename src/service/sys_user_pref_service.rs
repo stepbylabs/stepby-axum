@@ -980,7 +980,9 @@ impl SysUserPrefService {
         Ok(out)
     }
 
-    /// b635：自定义共享目标候选（同租户启用存活用户/角色；排除当前登录用户）。
+    /// b635/b711：自定义共享目标候选（同租户启用存活用户/角色；排除当前登录用户）。
+    ///
+    /// 本人排除下推到仓储 SQL（limit 之前），避免活跃用户 >500 时返回 499 条并漏掉第 501 个合法候选。
     pub async fn list_filter_scheme_share_options(
         &self,
         user_id: i64,
@@ -988,7 +990,11 @@ impl SysUserPrefService {
     ) -> Result<FilterSchemeShareOptionsVo, ServiceError> {
         let users = self
             .pref_repo
-            .list_enabled_share_users(tenant_id, MAX_FILTER_SCHEME_SHARE_OPTION_USERS)
+            .list_enabled_share_users(
+                tenant_id,
+                Some(user_id),
+                MAX_FILTER_SCHEME_SHARE_OPTION_USERS,
+            )
             .await?;
         let roles = self
             .pref_repo
@@ -997,7 +1003,6 @@ impl SysUserPrefService {
         Ok(FilterSchemeShareOptionsVo {
             users: users
                 .into_iter()
-                .filter(|(id, _, _)| *id != user_id)
                 .map(|(user_id, user_name, nick_name)| FilterSchemeShareUserVo {
                     user_id,
                     user_name,
@@ -4459,6 +4464,63 @@ mod tests {
             .expect("恢复自定义范围");
         assert_eq!(restored[0].shared_user_ids, vec![bob]);
         assert_eq!(restored[0].shared_role_ids, vec![role_ok]);
+    }
+
+    /// b711：共享目标候选的「排除本人」必须先于 SQL limit。
+    ///
+    /// 旧实现先取前 500 个启用用户再在内存剔掉当前用户：当租户活跃用户恰好 501 人且
+    /// 当前用户排第一时，结果只有 499 条且第 501 个合法候选被漏掉。本用例用真实迁移库
+    /// 插入 501 个启用存活用户，对旧实现可证伪。
+    #[tokio::test]
+    async fn b711_share_option_users_exclude_self_before_limit() {
+        use crate::entity::sys_user::{ActiveModel as UserActiveModel, Entity as UserEntity};
+        use sea_orm::{EntityTrait, Set};
+
+        let db = crate::repository::test_support::migrated_db()
+            .await
+            .expect("迁移测试库");
+        let store: Arc<dyn crate::shared_store::SharedStore> =
+            Arc::new(crate::shared_store::LocalStore::new(db.clone()));
+        let svc = SysUserPrefService::new(db.clone(), store);
+
+        let base = 9_711_000_i64;
+        let alice = base; // user_id 最小者即当前用户，旧实现会占用 500 上限的一个名额
+        let mut models = Vec::with_capacity(501);
+        for i in 0..501 {
+            models.push(UserActiveModel {
+                user_id: Set(base + i),
+                user_name: Set(format!("b711_u{i}")),
+                nick_name: Set(format!("b711_u{i}")),
+                status: Set(Some("0".to_string())),
+                del_flag: Set(Some("0".to_string())),
+                tenant_id: Set(7),
+                ..Default::default()
+            });
+        }
+        for chunk in models.chunks(100) {
+            UserEntity::insert_many(chunk.to_vec())
+                .exec(&db)
+                .await
+                .expect("批量插入测试用户");
+        }
+
+        let options = svc
+            .list_filter_scheme_share_options(alice, 7)
+            .await
+            .expect("共享目标候选");
+        assert_eq!(
+            options.users.len(),
+            500,
+            "排除本人后仍应返回满额 500 条候选（旧实现只有 499 条）"
+        );
+        assert!(
+            options.users.iter().all(|u| u.user_id != alice),
+            "当前用户必须被排除"
+        );
+        assert!(
+            options.users.iter().any(|u| u.user_id == base + 500),
+            "第 501 个合法用户必须进入候选（排在第 500 位），旧实现会被 limit 截掉"
+        );
     }
 
     /// b635：按部门共享 + 子部门继承（sys_dept.ancestors 判定、开关沿用/关闭、软删部门 fail-closed）。

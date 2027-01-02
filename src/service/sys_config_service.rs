@@ -2335,6 +2335,75 @@ mod tests {
         );
     }
 
+    /// b711：租户生效视图必须按「本租户全部 key」在 SQL 侧排除平台覆盖行，
+    /// 不能只看本次筛选命中的 own 行（否则租户把覆盖行改名后，按平台旧名仍能搜出旧行）。
+    #[tokio::test]
+    async fn b711_tenant_effective_view_excludes_shadowed_platform_rows() {
+        use crate::repository::test_support::migrated_db;
+        use crate::shared_store::{LocalStore, SharedStore};
+        use sea_orm::ConnectionTrait;
+        use std::sync::Arc;
+
+        let db = migrated_db().await.expect("迁移后的临时库");
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new(db.clone()));
+        let svc = SysConfigService::new(db.clone(), store);
+
+        db.execute_raw(sea_orm::Statement::from_string(
+            db.get_database_backend(),
+            "INSERT INTO sys_config (config_key, config_name, config_value, config_type, \
+             tenant_id, scope, tenant_editable, visible_to_tenant, create_time, update_time) VALUES \
+             ('b711.shadow', 'b711 平台旧名', 'old', 'N', 0, 'platform_default', '1', '1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP), \
+             ('b711.shadow', 'b711 租户新名', 'new', 'N', 7, 'tenant_private', '1', '0', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP), \
+             ('b711.visible', 'b711 平台下放', 'v', 'N', 0, 'platform_default', '1', '1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                .to_string(),
+        ))
+        .await
+        .expect("夹具写入");
+
+        let query = |name: &str| super::ConfigQueryDto {
+            page_num: 1,
+            page_size: 10,
+            config_name: Some(name.to_string()),
+            config_key: None,
+            config_type: None,
+            order_by_column: None,
+            is_asc: None,
+            begin_time: None,
+            end_time: None,
+        };
+
+        // 旧实现：own 按旧名筛选为空 → overridden 为空 → 平台旧行 b711.shadow 漏出（total=1）。
+        let (rows, total) = svc
+            .get_config_page(query("b711 平台旧名"), Some(7))
+            .await
+            .expect("按平台旧名查询");
+        assert_eq!(total, 0, "被租户覆盖的平台旧名不得出现在生效视图");
+        assert!(rows.is_empty(), "生效视图不得泄露被覆盖的平台旧行");
+
+        // 正向：关键词同时命中租户覆盖行与平台下放行，两者都返回且同 key 只保留租户行。
+        let (rows, total) = svc
+            .get_config_page(query("b711"), Some(7))
+            .await
+            .expect("按公共前缀查询");
+        assert_eq!(
+            total, 2,
+            "应为租户覆盖行 + 平台下放行各 1 条，实际: {total}"
+        );
+        let mut keys: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| (r.config_key.clone(), r.tenant_id))
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("b711.shadow".to_string(), 7),
+                ("b711.visible".to_string(), 0),
+            ],
+            "覆盖 key 必须只显示租户行，平台可见 key 正常显示"
+        );
+    }
+
     /// b571 形状锁：参数配置所有写入口共用配置写闸，编辑用 update_time 快照 CAS，
     /// 删除校验影响行数并走延迟二次缓存失效，平台键批量 upsert 也纳入写闸并精确失效；
     /// 唯一冲突映射具体 400，冲突文案中英文齐备。

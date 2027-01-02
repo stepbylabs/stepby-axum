@@ -147,9 +147,10 @@ impl SysConfigRepository {
     /// - **绝不返回** `visible_to_tenant != '1'` 的平台行（含全部 `platform_only` 行）；
     /// - 绝不返回其它租户的行（仅 `tenant_id = tid` 与平台 `tenant_id = 0`）。
     ///
-    /// 实现说明：平台行需排除"已被本租户覆盖"的 key，跨方言的 `NOT EXISTS` 子查询写法
-    /// 成本高且可读性差；sys_config 为小表（运维元数据），故在内存中按键去重合并，
-    /// 由调用方分页（见 `find_effective_page`）。
+    /// 实现说明：平台行在 SQL 侧以 `config_key NOT IN (SELECT config_key ... 本租户)`
+    /// 排除全部被覆盖 key 后再 `limit`，既避免被覆盖平台行占用 50000 名额挤掉
+    /// 真正的平台下放行，也避免租户行改名/换类型后按旧值筛选仍命中原平台旧行；
+    /// 两个有界查询的结果再在内存中排序合并（sys_config 为小表，运维元数据）。
     ///
     /// `sort`：动态排序（方案 B，白名单已在 service 层解析为 `SortOrder`）。合并后的行集
     /// 无法再走 SQL `ORDER BY`，在内存中按列排序（列覆盖与 service 白名单一致）；
@@ -180,24 +181,29 @@ impl SysConfigRepository {
                 .all(self.base.db())
                 .await?;
 
-        // 2. 平台可见行（visible_to_tenant = '1'，已排除 platform_only）
+        // 2. 平台可见行（visible_to_tenant = '1'，已排除 platform_only）。
+        // 覆盖判据取「本租户存在的全部 key」（不带筛选条件），并在 SQL 侧排除后再 limit：
+        // - 若只按本次 own 命中行过滤，租户行改名/不匹配筛选时平台旧行会借旧值漏出；
+        // - 若先 limit 再内存过滤，前 50000 条平台行若都被本租户覆盖，后续真正下放行会被截掉。
+        let tenant_keys = SysConfig::find()
+            .select_only()
+            .column(Column::ConfigKey)
+            .filter(Column::TenantId.eq(tid))
+            .into_query();
         let platform =
             Self::build_filter_query(config_name, config_key, config_type, begin_time, end_time)
                 .filter(Column::TenantId.eq(0))
                 .filter(Column::VisibleToTenant.eq("1"))
+                .filter(
+                    sea_orm::sea_query::Expr::col(Column::ConfigKey).not_in_subquery(tenant_keys),
+                )
                 .order_by_asc(Column::ConfigId)
                 .limit(EXPORT_MAX_ROWS)
                 .all(self.base.db())
                 .await?;
 
-        // 3. 同 key 以租户行覆盖平台行（租户行优先）
-        let overridden: std::collections::HashSet<String> =
-            own.iter().map(|m| m.config_key.clone()).collect();
-        for p in platform {
-            if !overridden.contains(&p.config_key) {
-                own.push(p);
-            }
-        }
+        // 3. 合并后统一排序（平台行已在 SQL 侧按覆盖 key 排除，不再需要内存去重）
+        own.extend(platform);
         match sort {
             Some(s) => Self::sort_models_by(&mut own, s),
             None => own.sort_by_key(|m| m.config_id),

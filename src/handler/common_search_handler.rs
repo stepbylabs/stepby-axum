@@ -109,7 +109,8 @@ pub async fn global_search(
     // 3. 租户隔离口径：None = 平台操作者不过滤，Some(tid) = 仅本租户（dashboard_stats 同范式）
     let tenant_scope = crate::common::tenant::tenant_scope(operator.tenant_id());
 
-    // 4. 执行检索（每域 cap 5、前缀优先排序），总条数截断到 limit（硬顶性能安全）
+    // 4. 执行检索（每域 cap 5、跨域轮转 + 全域前缀优先排序），
+    //    总条数截断到 limit（硬顶性能安全）；轮转保证固定域序不会把后续域整段饿死。
     let mut items =
         global_search_service::global_search(&state.db, &domains, tenant_scope, &q.raw).await?;
     items.truncate(limit as usize);

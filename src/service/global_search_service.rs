@@ -14,10 +14,12 @@
 //! - 性能安全：每域 cap 硬顶（sea-orm limit），q 中通配符按 **LIKE 转义 + 显式 ESCAPE**
 //!   处理——既不能放大扫描（`%` 不得变成全表），也不能把用户输入的字面 `_` 吃掉
 //!   （`sys_user` / `zhang_san` 这类词必须能搜到自己，见 [`SanitizedQuery`]）。
-//! - 排序：前缀命中优先（Rust 侧排序），域内次序按各实体主键/创建序稳定输出。
+//! - 排序：全域前缀命中优先（跨域合并后统一稳定排序），域间按轮转交错输出，
+//!   避免固定域序在 handler 总 limit 截断下把后续域整段饿死；域内按实体主键稳定输出。
 
 use sea_orm::{
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::LikeExpr,
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    sea_query::{Expr, ExprTrait, LikeExpr},
 };
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -148,9 +150,9 @@ pub async fn global_search(
     let Some(q) = sanitized_query(q) else {
         return Ok(Vec::new());
     };
-    let mut out: Vec<GlobalSearchItem> = Vec::new();
+    let mut by_domain: Vec<Vec<GlobalSearchItem>> = Vec::with_capacity(domains.len());
     for &domain in domains {
-        let mut items = match domain {
+        let items = match domain {
             SearchDomain::User => search_user(db, tenant_scope, &q.pattern).await?,
             SearchDomain::Dept => search_dept(db, tenant_scope, &q.pattern).await?,
             SearchDomain::Tenant => search_tenant(db, tenant_scope, &q.pattern).await?,
@@ -162,10 +164,31 @@ pub async fn global_search(
             SearchDomain::Task => search_task(db, tenant_scope, &q.pattern).await?,
             SearchDomain::Template => search_template(db, tenant_scope, &q.pattern).await?,
         };
-        sort_prefix_first(&mut items, &q.raw);
-        out.extend(items);
+        by_domain.push(items);
     }
-    Ok(out)
+    Ok(merge_domain_results(by_domain, &q.raw))
+}
+
+/// 跨域结果合并：先按域轮转交错，再对全域做稳定前缀优先排序。
+///
+/// 旧实现按固定域序 `out.extend(items)` 后直接交给 handler `truncate(limit)`：
+/// ① 前几个域各满 5 条时，后面域（配置/菜单/任务等）在默认 limit=10/20 下整段不可见；
+/// ② 排序只在域内做，后置域的前缀命中排在前面域的非前缀子串命中之后。
+fn merge_domain_results(
+    by_domain: Vec<Vec<GlobalSearchItem>>,
+    raw_query: &str,
+) -> Vec<GlobalSearchItem> {
+    let max_len = by_domain.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out: Vec<GlobalSearchItem> = Vec::with_capacity(by_domain.iter().map(Vec::len).sum());
+    for idx in 0..max_len {
+        for items in &by_domain {
+            if let Some(item) = items.get(idx) {
+                out.push(item.clone());
+            }
+        }
+    }
+    sort_prefix_first(&mut out, raw_query);
+    out
 }
 
 /// 用户域：sys_user（user_name / nick_name）
@@ -377,38 +400,50 @@ async fn search_config(
     // 同 key 以租户行覆盖平台行」。改造前这里只查 `tenant_id = tid`，
     // 于是平台下放的配置在列表里看得见、在搜索框里搜不到——同一份"租户可见配置"
     // 两个口径（功能缺陷，非越权）。平台操作者（None）仍看全量。
+    // 只投影搜索展示所需的 (config_id, config_key, config_name)，
+    // 不把 config_value 等无关列读进搜索链路。
     let matched = || {
-        sys_config::Entity::find().filter(
-            sea_orm::Condition::any()
-                .add(fuzzy_like(Col::ConfigKey, pattern))
-                .add(fuzzy_like(Col::ConfigName, pattern)),
-        )
+        sys_config::Entity::find()
+            .select_only()
+            .column(Col::ConfigId)
+            .column(Col::ConfigKey)
+            .column(Col::ConfigName)
+            .filter(
+                sea_orm::Condition::any()
+                    .add(fuzzy_like(Col::ConfigKey, pattern))
+                    .add(fuzzy_like(Col::ConfigName, pattern)),
+            )
     };
-    let rows = match tenant_scope {
+    let rows: Vec<(i64, String, Option<String>)> = match tenant_scope {
         Some(tid) => {
-            let own = matched()
+            let own: Vec<(i64, String, Option<String>)> = matched()
                 .filter(Col::TenantId.eq(tid))
                 .order_by_asc(Col::ConfigId)
                 .limit(PER_DOMAIN_CAP)
+                .into_tuple::<(i64, String, Option<String>)>()
                 .all(db)
                 .await?;
-            let platform = matched()
+            // 生效视图的覆盖判据取「本租户存在的全部 key」，不只是本次命中的 own 行：
+            // ① 平台侧在 SQL 侧先排除被覆盖 key 再 limit，避免前 5 条平台行全被覆盖时
+            //    真正的平台下放行被挡在 limit 之外（先 limit 再过滤会漏结果）；
+            // ② 租户行改名/不含关键词时，被它覆盖的平台旧行也不得再凭旧名被搜出来。
+            let tenant_keys = sys_config::Entity::find()
+                .select_only()
+                .column(Col::ConfigKey)
+                .filter(Col::TenantId.eq(tid))
+                .into_query();
+            let platform: Vec<(i64, String, Option<String>)> = matched()
                 .filter(Col::TenantId.eq(0))
                 .filter(Col::VisibleToTenant.eq("1"))
+                .filter(Expr::col(Col::ConfigKey).not_in_subquery(tenant_keys))
                 .order_by_asc(Col::ConfigId)
                 .limit(PER_DOMAIN_CAP)
+                .into_tuple::<(i64, String, Option<String>)>()
                 .all(db)
                 .await?;
-            // 同 key 以租户行覆盖平台行（与 `find_effective_all` 第 3 步同判据）
-            let overridden: std::collections::HashSet<String> =
-                own.iter().map(|m| m.config_key.clone()).collect();
             let mut merged = own;
-            merged.extend(
-                platform
-                    .into_iter()
-                    .filter(|p| !overridden.contains(&p.config_key)),
-            );
-            merged.sort_by_key(|m| m.config_id);
+            merged.extend(platform);
+            merged.sort_by_key(|m| m.0);
             merged.truncate(PER_DOMAIN_CAP as usize);
             merged
         }
@@ -416,17 +451,18 @@ async fn search_config(
             matched()
                 .order_by_asc(Col::ConfigId)
                 .limit(PER_DOMAIN_CAP)
+                .into_tuple::<(i64, String, Option<String>)>()
                 .all(db)
                 .await?
         }
     };
     Ok(rows
         .into_iter()
-        .map(|m| GlobalSearchItem {
+        .map(|(id, config_key, config_name)| GlobalSearchItem {
             item_type: "config".to_string(),
-            id: m.config_id,
-            title: m.config_key,
-            subtitle: m.config_name.unwrap_or_default(),
+            id,
+            title: config_key,
+            subtitle: config_name.unwrap_or_default(),
             url: "/system/config".to_string(),
         })
         .collect())
@@ -806,6 +842,111 @@ mod tests {
             legacy_count(fixture),
             2,
             "反例夹具失效：扫描抓不到旧判据，本形状锁是恒真绿"
+        );
+    }
+
+    /// b711：配置域生效视图在 SQL 侧排除被本租户覆盖的全部 key 后再 limit。
+    ///
+    /// 旧实现两个缺陷同时被本用例钉住：
+    /// ① 平台前 5 条全部被租户同 key 覆盖时，平台第 6..10 条（真正下放且未被覆盖）
+    ///    被 limit 挡在查询外，最终只返回租户行、漏掉平台可用配置；
+    /// ② 租户覆盖行改名后，平台旧名仍能被搜出来（覆盖判据只看本次命中行）。
+    #[tokio::test]
+    async fn b711_search_config_excludes_shadowed_platform_keys_before_limit() {
+        use sea_orm::ConnectionTrait;
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("内存库建连");
+        db.execute_unprepared(
+            "CREATE TABLE sys_config (\
+               config_id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL DEFAULT 0, \
+               config_key TEXT NOT NULL, config_name TEXT, \
+               visible_to_tenant TEXT NOT NULL DEFAULT '0')",
+        )
+        .await
+        .expect("建表");
+        // 平台 1..10：key p01..p10，name 均含「目标配置」；其中 1..5 被租户覆盖
+        let mut sql = String::from(
+            "INSERT INTO sys_config (config_id, tenant_id, config_key, config_name, visible_to_tenant) VALUES ",
+        );
+        let mut parts: Vec<String> = Vec::new();
+        for i in 1..=10 {
+            parts.push(format!("({i}, 0, 'p{i:02}', '目标配置 平台{i}', '1')"));
+        }
+        for i in 1..=5 {
+            parts.push(format!(
+                "({}, 7, 'p{i:02}', '目标配置 租户{i}', '0')",
+                100 + i
+            ));
+        }
+        // 平台被覆盖旧名：key shadow，平台名含「独有平台旧名」，租户改名后不含该词
+        parts.push("(11, 0, 'shadow', '独有平台旧名', '1')".to_string());
+        parts.push("(111, 7, 'shadow', '租户显示新名', '0')".to_string());
+        sql.push_str(&parts.join(","));
+        db.execute_unprepared(&sql).await.expect("插种子");
+
+        let rows = search_config(&db, Some(7), "%目标配置%")
+            .await
+            .expect("配置域搜索");
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(
+            ids,
+            vec![6, 7, 8, 9, 10],
+            "覆盖 key 必须先排除再取前 5 条，返回真正生效的配置 id（旧实现返回租户 101..105）"
+        );
+
+        let shadowed = search_config(&db, Some(7), "%独有平台旧名%")
+            .await
+            .expect("被覆盖旧名搜索");
+        assert!(
+            shadowed.is_empty(),
+            "租户覆盖行改名后，被覆盖的平台旧行不得再被搜出来，实际: {:?}",
+            shadowed.iter().map(|r| &r.title).collect::<Vec<_>>()
+        );
+    }
+
+    /// b711：跨域合并必须轮转交错且全局前缀优先。
+    ///
+    /// 旧实现 `out.extend` 固定域序：前两个域各 5 条就会吃掉 limit=10；
+    /// 且后置域的前缀命中排在前面域的非前缀命中之后。本用例直接驱动合并函数
+    /// （global_search 的实际返回值就是它），旧实现必红。
+    #[test]
+    fn b711_merge_domain_results_interleaves_domains_and_prioritizes_prefix_globally() {
+        let domain_a: Vec<GlobalSearchItem> = (1..=5)
+            .map(|i| GlobalSearchItem {
+                item_type: "user".into(),
+                id: i,
+                title: format!("xabc{i}"),
+                subtitle: String::new(),
+                url: "/system/user".into(),
+            })
+            .collect();
+        let domain_b = vec![GlobalSearchItem {
+            item_type: "config".into(),
+            id: 99,
+            title: "abcd".into(),
+            subtitle: String::new(),
+            url: "/system/config".into(),
+        }];
+        let merged = merge_domain_results(vec![domain_a, domain_b], "abc");
+        assert_eq!(
+            merged[0].title, "abcd",
+            "后置域的前缀命中必须排在前面域的非前缀命中之前"
+        );
+        let first_ten: Vec<&str> = merged.iter().take(10).map(|i| i.title.as_str()).collect();
+        assert!(
+            first_ten.contains(&"abcd") && first_ten.contains(&"xabc1"),
+            "轮转合并后 limit=10 必须同时覆盖前域与后域，实际: {first_ten:?}"
+        );
+        let user_order: Vec<&str> = merged
+            .iter()
+            .filter(|i| i.item_type == "user")
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(
+            user_order,
+            vec!["xabc1", "xabc2", "xabc3", "xabc4", "xabc5"],
+            "域内原有稳定顺序必须保持"
         );
     }
 }
