@@ -25,7 +25,7 @@ use crate::common::ServiceError;
 use crate::common::i18n::pick_owned;
 use crate::config::settings::AiConfig;
 use crate::service::sys_config_service::SysConfigService;
-use crate::utils::crypto::{seal_sensitive_value, unseal_sensitive_value};
+use crate::utils::crypto::{seal_sensitive_value, unseal_sensitive_for_credential};
 
 const KEY_ENABLED: &str = "sys.ai.enabled";
 const KEY_PROVIDER: &str = "sys.ai.provider";
@@ -82,8 +82,10 @@ pub struct AiConfigUpdateDto {
     #[garde(skip)]
     pub enabled: bool,
     /// LLM 提供方受控枚举：`openai` / `custom`（OpenAI 兼容协议）、`anthropic`（Messages API）、
-    /// `gemini`（generateContent API）；大小写/首尾空白规范化，未知值 400 拒绝
-    #[garde(length(chars, min = 1, max = 64))]
+    /// `gemini`（generateContent API）；大小写/首尾空白规范化，未知值 400 拒绝。
+    /// **最小长度不在 DTO 层校验**：草稿连通测试允许 provider 留空回落已存值
+    /// （`test_connectivity_draft`）；保存路径在 `update` 内显式拒绝空值。
+    #[garde(length(chars, max = 64))]
     pub provider: String,
     #[garde(length(chars, max = 300))]
     pub base_url: String,
@@ -91,7 +93,8 @@ pub struct AiConfigUpdateDto {
     /// oper_log is_sensitive_key 自动脱敏）
     #[garde(length(chars, max = 200))]
     pub api_key: Option<String>,
-    #[garde(length(chars, min = 1, max = 100))]
+    /// 同 provider：草稿测试空白回落已存 model，保存路径在 `update` 内显式拒绝空值。
+    #[garde(length(chars, max = 100))]
     pub model: String,
     #[garde(length(max = 2000))]
     pub allowed_tables: Vec<String>,
@@ -227,11 +230,21 @@ impl AiConfigService {
                 "AI 配置 allowed_tables 含非法标识符，已忽略这些条目"
             );
         }
-        // api_key：sys.ai.api_key 存的是信封密文（enc2: 前缀）——unseal 回明文；
-        // 键缺失/空回落 startup（env/config.toml 注入）
+        // api_key：sys.ai.api_key 存的是信封密文——unseal 回明文；
+        // 键缺失/空回落 startup（env/config.toml 注入）；密文解不开时按未配置处理
+        // （fail-closed，绝不把密文当 Bearer 凭据发给 provider 或在掩码中回显密文片段）
         let api_key = match self.raw(KEY_API_KEY).await? {
             Some(stored) if !stored.trim().is_empty() => {
-                unseal_sensitive_value(&stored, &self.enc_key)
+                match unseal_sensitive_for_credential(&stored, &self.enc_key) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::error!(
+                            "AI 配置 api_key 解密失败，按未配置处理（请检查 CONFIG_ENC_KEY 与密钥轮换）: {}",
+                            e
+                        );
+                        String::new()
+                    }
+                }
             }
             _ => self.startup.api_key.clone(),
         };
@@ -346,6 +359,21 @@ impl AiConfigService {
 
     /// 管理页更新：SSRF 校验 base_url + api_key seal + 六键写入 + 缓存失效
     pub async fn update(&self, dto: &AiConfigUpdateDto) -> Result<(), ServiceError> {
+        // 空值拒绝从 DTO garde 下沉到保存路径：草稿测试需要允许 provider/model 留空
+        // 回落已存值，但保存绝不能把空 provider/model 写进 sys_config（否则页面显示已保存、
+        // 推理必然 missing）。两条路径共用同一 DTO，校验边界在 service 内分开。
+        if dto.provider.trim().is_empty() {
+            return Err(ServiceError::bad_request(&pick_owned(
+                "模型提供方不能为空".to_string(),
+                "Model provider is required".to_string(),
+            )));
+        }
+        if dto.model.trim().is_empty() {
+            return Err(ServiceError::bad_request(&pick_owned(
+                "模型名称不能为空".to_string(),
+                "Model name is required".to_string(),
+            )));
+        }
         // R6-P：provider 是受控枚举（openai/custom/anthropic/gemini）。未知取值在写库前
         // 400 拒绝（fail-closed：静默按 OpenAI 兼容协议发请求会把流量发到错误端点/鉴权头）。
         let provider_value = validated_provider(&dto.provider)?.1;
@@ -1008,6 +1036,97 @@ mod tests {
             .await
             .expect_err("未知 provider 探活必须拒绝");
         assert_eq!(err.code, 400);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn update_still_rejects_blank_provider_or_model() {
+        let db = migrated_db().await;
+        let svc = service_with_startup(
+            db,
+            AiConfig {
+                enabled: true,
+                provider: "openai".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "k".into(),
+                model: "stored-model".into(),
+                ..AiConfig::default()
+            },
+        );
+        for (provider, model) in [("", "m"), ("   ", "m"), ("openai", ""), ("openai", "  ")] {
+            let mut dto = base_update_dto();
+            dto.provider = provider.into();
+            dto.model = model.into();
+            let err = svc
+                .update(&dto)
+                .await
+                .expect_err("保存路径必须拒绝空 provider/model");
+            assert_eq!(err.code, 400, "{provider:?}/{model:?}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_draft_provider_and_model_fall_back_to_stored_values() {
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use garde::Validate;
+
+        // DTO 层必须放行留空（历史 garde min=1 会让 HTTP 401/400 早退，草稿回落逻辑不可达）
+        let mut blank = base_update_dto();
+        blank.provider = String::new();
+        blank.model = "   ".into();
+        assert!(
+            blank.validate().is_ok(),
+            "草稿测试允许 provider/model 留空回落已存值"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(
+                |headers: HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer stored-key")
+                    );
+                    assert_eq!(body["model"], "stored-model");
+                    axum::Json(serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let db = migrated_db().await;
+        // 迁移种子会写入 sys.ai.model=gpt-4o-mini；显式改成 stored-model，验证空白草稿回落
+        // 的是“已存运行时值”而不是启动参数或迁移缺省。
+        db.execute_unprepared(
+            "UPDATE sys_config SET config_value = 'stored-model' WHERE config_key = 'sys.ai.model'",
+        )
+        .await
+        .expect("seed stored model");
+        let startup = AiConfig {
+            enabled: true,
+            provider: "openai".into(),
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            api_key: "stored-key".into(),
+            model: "startup-model".into(),
+            ..AiConfig::default()
+        };
+        let svc = service_with_startup(db, startup);
+        let mut draft = base_update_dto();
+        draft.provider = String::new();
+        draft.base_url = String::new();
+        draft.model = "  ".into();
+        draft.api_key = None;
+        let msg = svc
+            .test_connectivity_draft(&draft)
+            .await
+            .expect("留空 provider/model 必须回落已存配置完成探活");
+        assert!(msg.contains("stored-model"), "{msg}");
         server.abort();
     }
 

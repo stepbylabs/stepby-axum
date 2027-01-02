@@ -273,6 +273,21 @@ pub fn unseal_sensitive_value(stored: &str, master_key: &str) -> String {
     })
 }
 
+/// 凭据**使用路径**专用解密（出站鉴权 / 存储密钥喂给客户端）：
+/// 与展示/实体读路径的 [`unseal_sensitive_value`] 不同，带信封密文解不开时返回 `Err`，
+/// 绝不把密文本身当作明文凭据继续使用（否则换错 `CONFIG_ENC_KEY` 后会把
+/// `enc3:...` 密文当 Bearer/Secret 发给下游，并在管理页掩码里泄露密文前后缀）。
+/// 明文旧数据（无信封前缀）仍按原样放行，兼容迁移期。
+pub fn unseal_sensitive_for_credential(stored: &str, master_key: &str) -> anyhow::Result<String> {
+    if stored.is_empty() {
+        return Ok(String::new());
+    }
+    if !is_encrypted(stored) {
+        return Ok(stored.to_string());
+    }
+    decrypt_config_value(stored, master_key)
+}
+
 /// 加密敏感配置值（按当前运行期算法产出 `enc3:k1` 或 `enc4:k1` 信封）
 ///
 /// - AES（默认）：`enc3:k1:<base64(salt[16] || nonce[12] || ciphertext)>`，
@@ -1069,6 +1084,26 @@ mod crypto_tests {
         assert_ne!(encrypted, plaintext);
         let decrypted = decrypt_config_value(&encrypted, master_key).unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn test_credential_unseal_fails_closed_on_wrong_key_and_keeps_plaintext() {
+        let key = "test-master-key-for-aes-256-gcm-encryption";
+        let sealed = encrypt_config_value("sk-credential-value", key).unwrap();
+        assert_eq!(
+            unseal_sensitive_for_credential(&sealed, key).unwrap(),
+            "sk-credential-value"
+        );
+        assert!(
+            unseal_sensitive_for_credential(&sealed, "wrong-master-key-for-credential-test")
+                .is_err(),
+            "密文解不开时凭据路径必须 fail-closed，不能把信封串当明文凭据"
+        );
+        assert_eq!(
+            unseal_sensitive_for_credential("legacy-plain-secret", key).unwrap(),
+            "legacy-plain-secret"
+        );
+        assert_eq!(unseal_sensitive_for_credential("", key).unwrap(), "");
     }
 
     /// 构造一个 v1 信封（enc:），用于验证 decrypt_config_value 的向后兼容路径

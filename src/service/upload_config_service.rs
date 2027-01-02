@@ -30,7 +30,7 @@ use crate::common::i18n::pick_owned;
 use crate::config::settings::S3StorageConfig;
 use crate::service::sys_config_service::SysConfigService;
 use crate::storage::{S3Backend, StorageBackend};
-use crate::utils::crypto::{encrypt_config_value, unseal_sensitive_value};
+use crate::utils::crypto::{encrypt_config_value, unseal_sensitive_for_credential};
 
 const KEY_ACCESS_KEY: &str = "sys.upload.s3.access_key";
 const KEY_SECRET_KEY: &str = "sys.upload.s3.secret_key";
@@ -167,10 +167,20 @@ impl UploadConfigService {
             .effective_string(KEY_PUBLIC_ENDPOINT, &self.startup.public_endpoint)
             .await?;
         // secret_key：sys.upload.s3.secret_key 存的是信封密文——unseal 回明文；
-        // 键缺失/空回落 startup（env/config.toml 注入）
+        // 键缺失/空回落 startup（env/config.toml 注入）；密文解不开时按未配置处理
+        // （fail-closed，不把信封串当 S3 SecretKey 用于签名/回显掩码）
         let secret_key = match self.raw(KEY_SECRET_KEY).await? {
             Some(stored) if !stored.trim().is_empty() => {
-                unseal_sensitive_value(&stored, &self.enc_key)
+                match unseal_sensitive_for_credential(&stored, &self.enc_key) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::error!(
+                            "上传配置 S3 secret_key 解密失败，按未配置处理（请检查 CONFIG_ENC_KEY 与密钥轮换）: {}",
+                            e
+                        );
+                        String::new()
+                    }
+                }
             }
             _ => self.startup.secret_key.clone(),
         };
