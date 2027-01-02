@@ -355,22 +355,47 @@ pub struct SysFrontendErrorService {
     repo: SysFrontendErrorRepository,
 }
 
-/// 同批内按 `(level, source, message)` 去重（b448），最多保留 `MAX_IDENTICAL_PER_REPORT` 条。
+/// 归一化设备类型：trim 后命中白名单才保留（与落库/指标同源）。
+fn normalize_device_type(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| ALLOWED_DEVICE_TYPES.contains(s))
+        .map(str::to_string)
+}
+
+/// 将一条上报归一成**落库与指标共用**的规范形态（b706）。
+///
+/// 旧实现里去重键用原始 `level`/`source`，落库才 `normalize_enum`：`critical` 与
+/// `info` 都落库为 `info`，却因原始键不同绕过 `MAX_IDENTICAL_PER_REPORT` 折叠闸；
+/// 指标判断又直接比较原始 `source == "vital"`、原始 `device_type`，带空白的
+/// `" vital "`/`" mobile "` 落库已归一却被指标跳过（落库与指标两套口径）。
+/// 现在只归一一次，后续去重、指标与落库消费同一份规范值。
+fn canonicalize_item(mut it: FrontendErrorItem) -> FrontendErrorItem {
+    it.level = normalize_enum(&it.level, ALLOWED_LEVELS, "info", MAX_LEVEL_LEN);
+    it.source = normalize_enum(&it.source, ALLOWED_SOURCES, "other", MAX_SOURCE_LEN);
+    it.device_type = normalize_device_type(it.device_type.as_deref());
+    it
+}
+
+/// 同批内按**规范化后的** `(level, source, message)` 去重（b448），
+/// 最多保留 `MAX_IDENTICAL_PER_REPORT` 条。
 ///
 /// 抽成纯函数是为了能被单测直接钉住——藏在 async 方法体里就只能靠集成测试，
 /// 而这类"兜底闸"恰恰最容易在重构时被顺手删掉且无人发现。
 ///
-/// 归一化口径与落库侧一致：`level`/`source`/`message` 都 `trim` 后比较
-/// （客户端可能带尾随空白导致同一事件被当成两条）。
+/// 归一化口径与落库侧一致：`level`/`source` 按枚举白名单归一（非法值回落
+/// `info`/`other`，因此同一非法枚举变体不能放大同批条数），`message` 去首尾空白；
+/// 返回的就是规范形态，供落库与指标直接消费。
 pub(crate) fn dedupe_identical(items: Vec<FrontendErrorItem>) -> Vec<FrontendErrorItem> {
     let mut seen: std::collections::HashMap<(String, String, String), usize> =
         std::collections::HashMap::new();
     items
         .into_iter()
+        .map(canonicalize_item)
         .filter(|it| {
             let key = (
-                it.level.trim().to_string(),
-                it.source.trim().to_string(),
+                it.level.clone(),
+                it.source.clone(),
                 it.message.as_deref().unwrap_or("").trim().to_string(),
             );
             let n = seen.entry(key).or_insert(0);
@@ -409,9 +434,14 @@ impl SysFrontendErrorService {
             .into_iter()
             .map(|it| {
                 // FCP-010：vitals 同步观察进 Prometheus 直方图/gauge（与落库同源），
-                // 供 stepby-frontend-vitals 告警组做 P95 退化检测
-                if it.source == "vital"
-                    && let (Some(name), Some(value)) = (it.name.as_deref(), it.value)
+                // 供 stepby-frontend-vitals 告警组做 P95 退化检测。
+                // b706：source/device 已在 dedupe_identical 中按落库白名单归一，
+                // 这里直接用规范值，禁止再对原始字符串比较（否则 " vital "/" mobile " 落库了却漏指标）。
+                if it.source == SOURCE_VITAL
+                    && let (Some(name), Some(value)) = (
+                        it.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        it.value,
+                    )
                 {
                     let device = it.device_type.as_deref().unwrap_or("unknown");
                     if name == "CLS" {
@@ -423,30 +453,15 @@ impl SysFrontendErrorService {
                     }
                 }
                 FrontendErrorActiveModel {
-                    level: Set(normalize_enum(
-                        &it.level,
-                        ALLOWED_LEVELS,
-                        "info",
-                        MAX_LEVEL_LEN,
-                    )),
-                    source: Set(normalize_enum(
-                        &it.source,
-                        ALLOWED_SOURCES,
-                        "other",
-                        MAX_SOURCE_LEN,
-                    )),
+                    level: Set(it.level.clone()),
+                    source: Set(it.source.clone()),
                     name: Set(opt_truncate(&it.name, MAX_NAME_LEN)),
                     // b132：遥测落库前脱敏（查询值遮蔽 / 凭据键丢弃），C.9 边界兜底
                     message: Set(opt_redact_truncate(&it.message, MAX_MESSAGE_LEN)),
                     stack: Set(opt_redact_truncate(&it.stack, MAX_STACK_LEN)),
                     page_url: Set(opt_sanitize_page_url(&it.page_url)),
                     user_agent: Set(opt_truncate(&it.user_agent, MAX_USER_AGENT_LEN)),
-                    device_type: Set(it
-                        .device_type
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| ALLOWED_DEVICE_TYPES.contains(s))
-                        .map(str::to_string)),
+                    device_type: Set(it.device_type.clone()),
                     view_width: Set(it.view_width),
                     view_height: Set(it.view_height),
                     value: Set(it.value),
@@ -719,6 +734,99 @@ impl SysFrontendErrorService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b706：去重键必须使用与落库相同的枚举归一结果，否则非法枚举变体
+    /// （如 `critical` 与合法 `info` 都落成 `info`）会绕过单批折叠闸。
+    #[test]
+    fn dedupe_collapses_items_that_share_normalized_storage_values() {
+        let mk = |level: &str, source: &str, msg: &str| FrontendErrorItem {
+            level: level.to_string(),
+            source: source.to_string(),
+            name: None,
+            message: Some(msg.to_string()),
+            stack: None,
+            page_url: None,
+            user_agent: None,
+            device_type: None,
+            view_width: None,
+            view_height: None,
+            value: None,
+        };
+        let out = dedupe_identical(vec![
+            mk("critical", "not-a-source", "same"),
+            mk("info", "other", "same"),
+            mk("CRITICAL", " OTHER ", " same "),
+        ]);
+        assert_eq!(out.len(), 1, "规范化后同一事件必须折叠成一条");
+        assert_eq!(out[0].level, "info");
+        assert_eq!(out[0].source, "other");
+    }
+
+    /// b706：`vital` 来源与设备类型必须返回规范值，供落库与指标同源消费。
+    #[test]
+    fn dedupe_normalizes_vital_source_and_device_for_metrics() {
+        let mk = |name: &str, source: &str, device: Option<&str>| FrontendErrorItem {
+            level: " info ".to_string(),
+            source: source.to_string(),
+            name: Some(name.to_string()),
+            message: Some(name.to_string()),
+            stack: None,
+            page_url: None,
+            user_agent: None,
+            device_type: device.map(str::to_string),
+            view_width: None,
+            view_height: None,
+            value: Some(1200.0),
+        };
+        let out = dedupe_identical(vec![
+            mk(" LCP ", " vital ", Some(" mobile ")),
+            mk("CLS", "vital", Some("bogus")),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].level, "info");
+        assert_eq!(out[0].source, SOURCE_VITAL);
+        assert_eq!(out[0].device_type.as_deref(), Some("mobile"));
+        assert_eq!(out[1].source, SOURCE_VITAL);
+        assert_eq!(out[1].device_type, None, "白名单外设备类型必须置空");
+    }
+
+    /// b706 形状锁：report 消费的去重结果必须是规范值，且指标/落库不得再按原始值判断。
+    #[test]
+    fn report_consumes_canonicalized_item_for_storage_and_metrics() {
+        let src = include_str!("sys_frontend_error_service.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("测试模块边界必须存在");
+        let start = prod
+            .find("pub async fn report(")
+            .expect("report 必须在生产段");
+        let rest = &prod[start + 1..];
+        let end = rest
+            .find("\n    pub async fn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        let body = &prod[start..start + 1 + end];
+        assert!(
+            body.contains("let items = dedupe_identical(items);"),
+            "report 必须先做规范化去重"
+        );
+        assert!(
+            body.contains("it.source == SOURCE_VITAL") && !body.contains("it.source == \"vital\""),
+            "指标判断必须使用规范来源常量，不得比较原始字面量"
+        );
+        assert_eq!(
+            body.matches("normalize_enum(").count(),
+            0,
+            "report 不得自行再归一一次（会与去重键形成两套口径）"
+        );
+        assert!(
+            body.contains("level: Set(it.level.clone())")
+                && body.contains("source: Set(it.source.clone())")
+                && body.contains("device_type: Set(it.device_type.clone())"),
+            "落库字段必须直接消费规范化后的枚举/设备值"
+        );
+    }
 
     /// b448：同批内同一事件的重复上报必须被折叠。
     ///

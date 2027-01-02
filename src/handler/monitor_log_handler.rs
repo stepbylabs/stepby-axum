@@ -13,6 +13,7 @@
 //!   尾部 4MB（超过则仅取尾 4MB），从尾部解析出行后只返回末尾 `lines` 行，避免整文件
 //!   读入内存导致 OOM。
 
+use std::io::Read;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -82,6 +83,56 @@ fn open_regular_log_file(path: &std::path::Path) -> std::io::Result<(std::fs::Fi
         ));
     }
     Ok((file, meta.len()))
+}
+
+// ==================== 尾部读取边界（b706） ====================
+
+/// 读取日志尾部窗口的原始字节。
+///
+/// 返回 `(buf, has_probe)`：
+/// - `size <= limit`：从当前位置（文件开头）最多读 `size` 字节，`has_probe=false`；
+/// - `size > limit`：多读 1 字节作为“前置探测位”（起点为 `size - limit - 1`），
+///   `has_probe=true`，窗口内容为 `buf[1..]`；
+/// - 统一用 `Read::take` 而非 `read_exact`：文件在 `metadata` 与读取之间被轮转截断时
+///   返回已读到的较短内容，不再因 `UnexpectedEof` 把一次正常查看变成 500；
+///   文件增长也不会超限读取。
+fn read_tail_raw<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    size: u64,
+    limit: u64,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    if limit == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let mut buf = Vec::new();
+    if size > limit {
+        reader.seek(std::io::SeekFrom::Start(size - limit - 1))?;
+        reader.take(limit + 1).read_to_end(&mut buf)?;
+        Ok((buf, true))
+    } else {
+        reader.take(size).read_to_end(&mut buf)?;
+        Ok((buf, false))
+    }
+}
+
+/// 计算尾部窗口内第一段**完整行**的起始偏移。
+///
+/// 截断点落在行中间时，窗口首行是残缺片段，不能作为日志行返回（它的级别会被
+/// `extract_level` 误判成 INFO，文本也只剩半句）。有探测位时：
+/// - 探测位是 `\n` ⇒ 窗口正好从行首开始，全部保留；
+/// - 否则跳过窗口内第一个 `\n` 之前的不完整行；
+/// - 窗口内没有换行 ⇒ 整窗都是同一残行，返回空内容，不返回半截日志。
+fn tail_payload_offset(buf: &[u8], has_probe: bool) -> usize {
+    if !has_probe || buf.is_empty() {
+        return 0;
+    }
+    if buf[0] == b'\n' {
+        return 1;
+    }
+    match buf[1..].iter().position(|&b| b == b'\n') {
+        Some(pos) => 1 + pos + 1,
+        None => buf.len(),
+    }
 }
 
 // ==================== DTO ====================
@@ -155,7 +206,7 @@ fn collect_log_files(dir: &std::path::Path) -> std::io::Result<Vec<LogFileInfo>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut result = Vec::new();
+    let mut result: Vec<(i64, LogFileInfo)> = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let Ok(meta) = entry.metadata() else { continue };
@@ -184,16 +235,23 @@ fn collect_log_files(dir: &std::path::Path) -> std::io::Result<Vec<LogFileInfo>>
         )
         .format("%Y-%m-%d %H:%M:%S")
         .to_string();
-        result.push(LogFileInfo {
-            file_name: name,
-            file_size: size,
-            file_size_str: human_bytes(size),
-            last_modified: modified_str,
-        });
+        result.push((
+            modified,
+            LogFileInfo {
+                file_name: name,
+                file_size: size,
+                file_size_str: human_bytes(size),
+                last_modified: modified_str,
+            },
+        ));
     }
-    // 按修改时间倒序（最新日志在前）
-    result.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
-    Ok(result)
+    // 按修改时间戳倒序（最新日志在前）；同一秒内按文件名倒序作稳定 tie-break
+    // （b706：旧实现按格式化到秒的本地时间字符串排序，同秒文件顺序取决于目录枚举顺序）
+    result.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.file_name.cmp(&a.1.file_name))
+    });
+    Ok(result.into_iter().map(|(_, info)| info).collect())
 }
 
 // ==================== Handler ====================
@@ -277,19 +335,13 @@ pub async fn tail(
                 ));
             }
             let (mut file, size) = open_regular_log_file(&path)?;
-            use std::io::{Read, Seek, SeekFrom};
-            // 只读取尾部 TAIL_READ_LIMIT_BYTES，防止超大文件整读内存
-            let read_bytes = if size > TAIL_READ_LIMIT_BYTES {
-                file.seek(SeekFrom::End(-(TAIL_READ_LIMIT_BYTES as i64)))?;
-                TAIL_READ_LIMIT_BYTES as usize
-            } else {
-                size as usize
-            };
-            let mut buf = vec![0u8; read_bytes];
-            file.read_exact(&mut buf)?;
+            // 只读取尾部 TAIL_READ_LIMIT_BYTES，防止超大文件整读内存；
+            // 截断点落在行中时丢弃残缺首行（b706，见 read_tail_raw/tail_payload_offset）
+            let (raw, has_probe) = read_tail_raw(&mut file, size, TAIL_READ_LIMIT_BYTES)?;
+            let payload_start = tail_payload_offset(&raw, has_probe);
 
             // 切分成行（跳过尾部空行）
-            let content = String::from_utf8_lossy(&buf);
+            let content = String::from_utf8_lossy(&raw[payload_start..]);
             let mut lines: Vec<&str> = content.split('\n').collect();
             while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
                 lines.pop();
@@ -348,6 +400,58 @@ pub async fn tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// b706：tail 读取窗口必须容忍文件缩短（不得 read_exact 抛 UnexpectedEof），
+    /// 且截断点落在行中时丢弃残缺首行，不能把半句日志当 INFO 行返回。
+    #[test]
+    fn read_tail_raw_and_offset_handle_truncation_and_line_boundaries() {
+        use std::io::Cursor;
+
+        // 小文件：全量读取，不设探测位
+        let small = b"line1\nline2\n";
+        let mut c = Cursor::new(small.to_vec());
+        let (raw, probe) = read_tail_raw(&mut c, small.len() as u64, 1024).unwrap();
+        assert!(!probe);
+        assert_eq!(raw, small);
+        assert_eq!(tail_payload_offset(&raw, probe), 0);
+
+        // 起点在行中：探测位不是换行 ⇒ 跳过窗口内残缺首行（只留完整行 third）
+        let file = b"first\nsecond\nthird\n";
+        let limit = 12;
+        let mut c = Cursor::new(file.to_vec());
+        let (raw, probe) = read_tail_raw(&mut c, file.len() as u64, limit).unwrap();
+        assert!(probe);
+        assert!(raw.len() as u64 <= limit + 1);
+        let payload = String::from_utf8_lossy(&raw[tail_payload_offset(&raw, probe)..]).to_string();
+        assert_eq!(payload, "third\n", "残缺的 second 行不得作为日志行返回");
+
+        // 起点正好在行首：探测位是换行 ⇒ 全部保留
+        let file = b"old\nnew1\nnew2";
+        let limit = 9; // 尾 9 字节 = "new1\nnew2"，前一字节是 '\n'
+        let mut c = Cursor::new(file.to_vec());
+        let (raw, probe) = read_tail_raw(&mut c, file.len() as u64, limit).unwrap();
+        assert!(probe);
+        let payload = String::from_utf8_lossy(&raw[tail_payload_offset(&raw, probe)..]).to_string();
+        assert_eq!(payload, "new1\nnew2");
+
+        // 窗口内没有换行 ⇒ 整窗都是同一残行，按空内容处理
+        let file = b"aaa\nlongpartial";
+        let mut c = Cursor::new(file.to_vec());
+        let (raw, probe) = read_tail_raw(&mut c, file.len() as u64, 5).unwrap();
+        assert!(probe);
+        assert_eq!(tail_payload_offset(&raw, probe), raw.len());
+        assert!(raw[tail_payload_offset(&raw, probe)..].is_empty());
+
+        // 文件在 metadata 后被截短：读取返回较短内容或空，而不是 UnexpectedEof
+        let mut c = Cursor::new(b"short".to_vec());
+        let (raw, probe) = read_tail_raw(&mut c, 100, 10).unwrap();
+        assert!(probe);
+        assert!(raw.is_empty(), "seek 越过已截短文件末尾时应读到空窗口");
+        let mut c = Cursor::new(b"short".to_vec());
+        let (raw, probe) = read_tail_raw(&mut c, 10, 20).unwrap();
+        assert!(!probe);
+        assert_eq!(raw, b"short");
+    }
 
     #[test]
     fn test_valid_log_file_name() {
