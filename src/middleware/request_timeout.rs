@@ -80,17 +80,22 @@ const _: () = assert!(
 
 /// 走长任务档的路由模板（与 `src/router/**` 注册**逐字一致**，由形状锁对账）。
 ///
-/// 只登记"handler 在请求 future 内等待 ≥ 一个长预算"的端点。刻意**不**登记的同类：
+/// 只登记"handler 在请求 future 内等待接近或超过默认档"的端点。刻意**不**登记的同类：
 /// - `GET /system/backup/download/{backupId}`：流式出 body，`next.run()` 的 future 只到
 ///   **响应头就绪**为止，body 不在本层计时——把下载卷进来只会让档位失去意义；
 /// - `POST /system/backup/self-export`、归档下载：同一形状（流式）；
 /// - `POST /ai/chat/stream`（b702 SSE）：前置校验通过后 handler 立刻返回响应头，LLM 流式
-///   生成在 `spawn_tracked` 任务里由 `chat_stream_budget`（2×timeout+30s）约束，
+///   生成在 `spawn_tracked` 任务里由 `chat_stream_budget`（3×timeout+30s，b704 校正）约束，
 ///   并发许可由 SSE 响应流持有、客户端断开即归还——纳入本层默认档没有意义。
+///
+/// b704：`POST /ai/chat`（非流式）默认最坏是 2 次 LLM + 1 次受控 SQL 共 `3×30+30=120s`，
+/// 与默认档 120s 贴边且没有 DB/结算余量；纳入长任务档后与流式任务预算、前端
+/// `LONG_TASK_TIMEOUT=390s` 同向对齐。
 pub const LONG_RUNNING_ROUTES: &[(&Method, &str)] = &[
     (&Method::POST, "/system/backup"),
     (&Method::POST, "/system/backup/restore/{backupId}"),
     (&Method::POST, "/system/ipLocation/update"),
+    (&Method::POST, "/ai/chat"),
 ];
 
 /// 某个请求应得的超时档（纯函数，便于逐条证伪）。
@@ -205,6 +210,7 @@ mod tests {
             (&Method::POST, "/system/backup"),
             (&Method::POST, "/system/backup/restore/7"),
             (&Method::POST, "/system/ipLocation/update"),
+            (&Method::POST, "/ai/chat"),
         ];
         assert!(
             cases.len() == LONG_RUNNING_ROUTES.len(),
@@ -233,6 +239,7 @@ mod tests {
             (&Method::POST, "/system/backup"),
             (&Method::POST, "/system/backup/restore/7"),
             (&Method::POST, "/system/ipLocation/update"),
+            (&Method::POST, "/ai/chat"),
         ];
         for prefix in API_PATH_PREFIXES {
             for (method, path) in cases {
@@ -283,6 +290,9 @@ mod tests {
             (&Method::PUT, "/system/ipLocation/update"),
             (&Method::POST, "/system/login"),
             (&Method::GET, "/monitor/server"),
+            // b704：流式问数由事件流持有连接，不在请求层长档；同路径 GET 也不得外溢。
+            (&Method::POST, "/ai/chat/stream"),
+            (&Method::GET, "/ai/chat"),
         ];
         for (method, path) in cases {
             assert_eq!(
@@ -469,6 +479,10 @@ mod tests {
             covered("/system/ipLocation/update"),
             "IP 库热更新必须有长档"
         );
+        assert!(
+            covered("/ai/chat"),
+            "非流式 AI 问数最坏 3×timeout_secs+30s 必须有长档（b704）"
+        );
 
         // 调用点必须真的还在请求路径上（若将来改成后台任务，本锁要先红一次，
         // 由人来撤档——档位不得悄悄留着不管）
@@ -480,6 +494,13 @@ mod tests {
         assert!(
             backup_src.contains(".restore_backup("),
             "restore handler 已不再直接 await 恢复体 ⇒ 请复核长档登记是否还需要"
+        );
+        let ai_src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ai/handler.rs"))
+                .expect("AI handler 必须可读");
+        assert!(
+            ai_src.contains(".chat_with_conversation("),
+            "非流式 AI 问数已不再在请求路径直接 await ⇒ 请复核 /ai/chat 长档登记是否还需要"
         );
     }
 

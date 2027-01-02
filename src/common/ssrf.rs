@@ -33,11 +33,31 @@
 //! 可自行改为「解析成字面 IP → 直连该 IP + Host/SNI 覆盖」模式，但会牺牲调试器的域名灵活性。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 
 use crate::common::i18n::pick_owned;
 
 /// 允许的出站请求 scheme
 pub const ALLOWED_SCHEMES: [&str; 2] = ["http", "https"];
+
+/// DNS 解析硬上限（秒）：系统解析器对不可达/恶意域名可能挂起数十秒，令配置保存、
+/// 连通测试与 HTTP 调试在请求层超时前一直占住 handler。外层请求档是 120s/360s，
+/// 这里独立收紧到 5s（fail-closed，超时按解析失败拒绝），保证配置类请求的预算可估。
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 统一 DNS 解析出口（带超时）；返回收集后的 IP 列表，调用方保留各自的中英文错误语义。
+enum DnsLookupError {
+    Timeout,
+    Failed(std::io::Error),
+}
+
+async fn lookup_host_addrs(host: &str, port: u16) -> Result<Vec<IpAddr>, DnsLookupError> {
+    match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+        Err(_) => Err(DnsLookupError::Timeout),
+        Ok(Err(e)) => Err(DnsLookupError::Failed(e)),
+        Ok(Ok(addrs)) => Ok(addrs.map(|sa| sa.ip()).collect()),
+    }
+}
 
 /// 应阻断的 IPv4 地址段（ICS/IANA 保留 + 内网 + 链路本地等）
 ///
@@ -311,16 +331,24 @@ pub async fn guard_gateway_url(url_str: &str) -> Result<(), String> {
         }
     };
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host.as_str(), port))
+    let addrs = lookup_host_addrs(host.as_str(), port)
         .await
-        .map_err(|e| {
-            pick_owned(
+        .map_err(|e| match e {
+            DnsLookupError::Timeout => pick_owned(
+                format!(
+                    "网关主机 DNS 解析超时：{host}（超过 {}s）",
+                    DNS_LOOKUP_TIMEOUT.as_secs()
+                ),
+                format!(
+                    "Gateway host DNS resolution timed out: {host} (over {}s)",
+                    DNS_LOOKUP_TIMEOUT.as_secs()
+                ),
+            ),
+            DnsLookupError::Failed(e) => pick_owned(
                 format!("网关主机 DNS 解析失败：{host}（{e}）"),
                 format!("Gateway host DNS resolution failed: {host} ({e})"),
-            )
-        })?
-        .map(|sa| sa.ip())
-        .collect();
+            ),
+        })?;
     if addrs.is_empty() {
         // 解析"成功"但一条地址都没有：连不上是既定事实，早报比让 HTTP 层挂到超时好
         return Err(pick_owned(
@@ -409,16 +437,22 @@ pub async fn validate_host_resolution(host: &str, port: u16) -> Result<(), Strin
         };
     }
 
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| {
-            pick_owned(
-                format!("DNS 解析失败：{host}（{e}）"),
-                format!("DNS resolution failed: {host} ({e})"),
-            )
-        })?
-        .map(|sa| sa.ip())
-        .collect();
+    let addrs = lookup_host_addrs(host, port).await.map_err(|e| match e {
+        DnsLookupError::Timeout => pick_owned(
+            format!(
+                "DNS 解析超时：{host}（超过 {}s）",
+                DNS_LOOKUP_TIMEOUT.as_secs()
+            ),
+            format!(
+                "DNS resolution timed out: {host} (over {}s)",
+                DNS_LOOKUP_TIMEOUT.as_secs()
+            ),
+        ),
+        DnsLookupError::Failed(e) => pick_owned(
+            format!("DNS 解析失败：{host}（{e}）"),
+            format!("DNS resolution failed: {host} ({e})"),
+        ),
+    })?;
     if addrs.is_empty() {
         return Err(pick_owned(
             format!("目标 {host} 未解析到任何地址"),
@@ -614,6 +648,30 @@ mod tests {
         // （返回 Err "DNS 解析失败"）结果同样为 Err，故本断言在任何环境下均稳定。
         let res = validate_host_resolution("localhost", 80).await;
         assert!(res.is_err(), "localhost 应命中环回拦截，实际 Ok: {res:?}");
+    }
+
+    /// b704：两处 DNS 解析都必须走带 5s 硬超时的单一出口，不得再出现裸 `lookup_host`。
+    #[test]
+    fn dns_lookup_is_timeout_bounded_and_single_exit() {
+        let src = include_str!("ssrf.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块边界必须存在")];
+        assert_eq!(
+            prod.matches("tokio::net::lookup_host(").count(),
+            1,
+            "生产码只允许 lookup_host_addrs 内一处 lookup_host，防止旁路绕过超时"
+        );
+        let lookup_pos = prod
+            .find("tokio::net::lookup_host(")
+            .expect("必须存在 DNS 解析出口");
+        let window = &prod[lookup_pos.saturating_sub(180)..lookup_pos];
+        assert!(
+            window.contains("tokio::time::timeout(") && window.contains("DNS_LOOKUP_TIMEOUT"),
+            "DNS 解析出口必须包在 DNS_LOOKUP_TIMEOUT 的 timeout 内"
+        );
+        assert!(
+            prod.contains("const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);"),
+            "DNS 解析上限必须保持 5s 且有明确常量"
+        );
     }
 
     #[tokio::test]

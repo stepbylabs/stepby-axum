@@ -43,8 +43,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures::FutureExt;
 
 use chrono::{NaiveDateTime, SecondsFormat, Utc};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
@@ -1153,7 +1156,13 @@ async fn run_worker(
         if *shutdown.borrow() {
             break;
         }
-        let outcome = run_locked_round(&exporter, &db, store.clone(), round_lock_needed).await;
+        let outcome = guard_siem_round(run_locked_round(
+            &exporter,
+            &db,
+            store.clone(),
+            round_lock_needed,
+        ))
+        .await;
         let wait = match outcome {
             Ok(report) => {
                 failure_streak = 0;
@@ -1192,6 +1201,21 @@ async fn run_worker(
         }
     }
     tracing::info!("SIEM 安全日志导出 worker 收到停机信号，已退出");
+}
+
+/// 单轮 panic 隔离（b704）：长驻导出 worker 不套固定总超时（避免截断合法长批次），
+/// 但单轮内发生 panic 时绝不能把整个 worker 一起带走——捕获后按普通失败轮次返回，
+/// 由外层 `failure_streak` 计数、ERROR 留痕并指数退避；游标未推进，下一轮安全重试。
+async fn guard_siem_round<F>(round: F) -> Result<SiemRoundReport, String>
+where
+    F: std::future::Future<Output = Result<SiemRoundReport, String>>,
+{
+    match AssertUnwindSafe(round).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => {
+            Err("SIEM 安全日志导出一轮发生 panic（已隔离，游标未推进，下一轮重试）".to_string())
+        }
+    }
 }
 
 async fn run_locked_round(
@@ -1575,5 +1599,35 @@ mod tests {
             cursor_key(&cfg, SiemSource::Audit),
             "siem_export:cursor:audit:all"
         );
+    }
+
+    /// b704：单轮 panic 被隔离成可重试失败轮次；正常结果（含业务 Err）原样透传。
+    #[tokio::test]
+    async fn guarded_round_isolates_panic_and_preserves_results() {
+        let panicked = guard_siem_round(async {
+            if std::hint::black_box(true) {
+                panic!("synthetic siem round panic");
+            }
+            Ok::<SiemRoundReport, String>(SiemRoundReport::default())
+        })
+        .await;
+        assert!(
+            matches!(panicked, Err(ref msg) if msg.contains("panic") && msg.contains("游标未推进")),
+            "单轮 panic 必须转成可重试的 Err，实际: {panicked:?}"
+        );
+
+        let business_err = guard_siem_round(async { Err("cursor corrupt".to_string()) }).await;
+        assert_eq!(business_err, Err("cursor corrupt".to_string()));
+
+        let ok = guard_siem_round(async {
+            Ok(SiemRoundReport {
+                sent_events: 2,
+                sent_bytes: 128,
+                per_source: BTreeMap::from([("audit", 2)]),
+            })
+        })
+        .await
+        .expect("正常轮次必须原样返回");
+        assert_eq!(ok.sent_events, 2);
     }
 }

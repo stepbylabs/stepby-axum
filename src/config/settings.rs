@@ -5857,10 +5857,14 @@ pub struct AiConfig {
     /// 是否启用 AI 助手（false 时 /ai/* 一律 403 + 明确降级提示）
     #[serde(default)]
     pub enabled: bool,
-    /// LLM 提供方（当前实现 OpenAI 兼容协议：OpenAI / DeepSeek / Ollama / vLLM 等）
+    /// LLM 提供方受控枚举：`openai | custom | anthropic | gemini`（b703）
+    /// - `openai` / `custom`：OpenAI 兼容 Chat Completions 协议（OpenAI / DeepSeek / Ollama / vLLM 等）
+    /// - `anthropic`：Anthropic 原生 Messages API
+    /// - `gemini`：Google Gemini 原生 generateContent API
     #[serde(default = "default_ai_provider")]
     pub provider: String,
-    /// OpenAI 兼容 base_url（如 `https://api.openai.com/v1`、`http://localhost:11434/v1`）
+    /// 提供方 API Base URL（如 `https://api.openai.com/v1`、`https://api.anthropic.com/v1`
+    /// 或 `https://generativelanguage.googleapis.com/v1beta`；自托管网关按所选协议填写）
     #[serde(default)]
     pub base_url: String,
     /// API Key（生产环境建议 AI_API_KEY 环境变量注入，不落盘）

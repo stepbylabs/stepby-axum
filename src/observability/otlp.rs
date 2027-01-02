@@ -2046,7 +2046,11 @@ pub async fn shutdown() {
     let handle = runtime.join.lock().await.take();
     if let Some(handle) = handle {
         match tokio::time::timeout(SHUTDOWN_TIMEOUT, handle).await {
-            Ok(_) => {}
+            Ok(Ok(())) => {}
+            Ok(Err(join_err)) => tracing::warn!(
+                error = %join_err,
+                "OTLP 导出器后台任务异常退出（未能确认尾部批次已刷出）"
+            ),
             Err(_) => tracing::warn!(
                 timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
                 "OTLP 导出器关闭超时，已放弃等待（未刷出的尾部批次在元数据中最多丢失一个周期）"

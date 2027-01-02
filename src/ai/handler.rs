@@ -618,16 +618,25 @@ async fn run_chat_stream_task(task: ChatStreamTask) {
     }
 }
 
+/// 问数链路在 LLM/SQL 阶段之外的固定余量（秒）：覆盖上下文/语义层加载、权限规则求值、
+/// 配额结算与历史落库。与中间件长任务档的 60s 余量相互独立，不替代它。
+pub(crate) const AI_CHAT_SLACK_SECS: u64 = 30;
+
+/// 问数链路最坏阶段预算（秒）：首次 LLM + 受控重写 LLM + 受控 SQL 执行共 3 段，
+/// 每段都独立受 `timeout_secs` 约束，再叠加固定余量。
+///
+/// b704 修正：旧公式只计 `2 * timeout + 30`，漏掉同样独立的 SQL 执行预算，
+/// 默认 30s 配置下最坏 2×30 + 30（SQL）+ DB 权限读取 > 90s，外层追踪会提前中止
+/// 仍在正常执行的请求并跳过终态结算/落库；流式与非流式都按同一口径计算。
+pub(crate) fn chat_stage_budget_secs(timeout_secs: u64) -> u64 {
+    timeout_secs
+        .max(1)
+        .saturating_mul(3)
+        .saturating_add(AI_CHAT_SLACK_SECS)
+}
+
 fn chat_stream_budget(effective: &AiConfig) -> std::time::Duration {
-    // 至多两次 LLM 调用（首次 + 受控重写），每次受 timeout_secs 约束；另留 30s 给
-    // 上下文加载、SQL 执行、配额结算与历史落库，避免外层追踪超时误杀正常收尾。
-    std::time::Duration::from_secs(
-        effective
-            .timeout_secs
-            .max(1)
-            .saturating_mul(2)
-            .saturating_add(30),
-    )
+    std::time::Duration::from_secs(chat_stage_budget_secs(effective.timeout_secs))
 }
 
 /// POST /ai/chat —— 自然语言问数据
@@ -1428,4 +1437,31 @@ pub async fn replay(
             row_count,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// b704：问数最坏链路 = 首次 LLM + 受控重写 LLM + 受控 SQL 执行，三段都要计入预算。
+    #[test]
+    fn chat_stage_budget_covers_two_llm_calls_and_one_sql_execution() {
+        assert_eq!(chat_stage_budget_secs(30), 120);
+        assert_eq!(chat_stage_budget_secs(60), 210);
+        // 0 不是"立即超时"的逃生口：按服务层一致的 max(1) 口径至少保留 1s 每阶段。
+        assert_eq!(chat_stage_budget_secs(0), 33);
+        // 极端配置不得溢出 panic。
+        assert_eq!(chat_stage_budget_secs(u64::MAX), u64::MAX);
+    }
+
+    /// 默认 30s 配置下的同步请求最坏预算落在长任务档（360s）内，客户端也有更长等待上限。
+    #[test]
+    fn default_chat_stage_budget_fits_the_long_task_tier() {
+        let default_budget = chat_stage_budget_secs(30);
+        assert!(
+            default_budget < crate::middleware::request_timeout::LONG_RUNNING_TIMEOUT_SECS,
+            "默认问数最坏预算 {default_budget}s 必须严格小于服务端长任务档，\
+             否则 /ai/chat 仍会在收尾/结算前被传输层砍断"
+        );
+    }
 }
