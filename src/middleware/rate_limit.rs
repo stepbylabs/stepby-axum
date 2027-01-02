@@ -127,17 +127,39 @@ struct TokenBucket {
     last_refill: Instant,
 }
 
+/// 本地令牌桶绝对硬顶（超限后拒绝新键，存量桶保留）。
+const LOCAL_BUCKET_ABSOLUTE_MAX: usize = 100_000;
+/// 本地令牌桶惰性清理的规模阈值（桶数超过即进入清理观察窗）。
+const LOCAL_BUCKET_CLEANUP_THRESHOLD: usize = 10_000;
+/// 闲置桶回收阈值（30 分钟未访问）。
+const LOCAL_BUCKET_MAX_IDLE_SECS: u64 = 1800;
+/// 惰性清理的最小执行间隔。
+///
+/// 清理会对整张 HashMap 做一次 `retain`；旧实现只要桶数超过阈值就**每次请求**都扫一遍，
+/// 建桶阶段退化成 O(n²)：10 万桶的压测/攻击场景下，限流器自己会占满 CPU，且扫描期间
+/// 一直持有互斥锁，后续请求全部排队。这里把全量扫描限制为最长每分钟一次，
+/// 硬顶仍逐请求生效（新键在 10 万处 fail-closed），既保留内存兜底又消除放大效应。
+const LOCAL_BUCKET_CLEANUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+struct RateLimiterState {
+    buckets: HashMap<String, TokenBucket>,
+    last_cleanup: Option<Instant>,
+}
+
 /// 全局限流器（per-IP 令牌桶）
 ///
 /// 使用 LazyLock 实现 once-only 初始化，所有请求共享同一实例。
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, TokenBucket>>,
+    state: Mutex<RateLimiterState>,
 }
 
 impl RateLimiter {
     fn new() -> Self {
         Self {
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(RateLimiterState {
+                buckets: HashMap::new(),
+                last_cleanup: None,
+            }),
         }
     }
 
@@ -156,16 +178,22 @@ impl RateLimiter {
     pub fn try_acquire_with_retry_after(&self, key: &str, config: RateLimitConfig) -> (bool, u64) {
         let now = Instant::now();
         // Mutex 中毒时恢复 Guard 而非 panic，遵循项目约定（P0-New-3）
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        // P0-5 改进：惰性清理，HashMap 大小超过阈值时，清理超过 30 分钟未访问的桶
-        // 防止恶意 IP 扫描导致 HashMap 无界增长（替代之前的占位 cleanup）
-        const CLEANUP_THRESHOLD: usize = 10000;
-        const MAX_IDLE_SECS: u64 = 1800; // 30 分钟
-        if buckets.len() > CLEANUP_THRESHOLD {
-            let idle_threshold = Duration::from_secs(MAX_IDLE_SECS);
-            buckets.retain(|_, bucket| now.duration_since(bucket.last_refill) <= idle_threshold);
+        // P0-5 改进 + b705：惰性清理只按最小间隔触发，避免桶数过阈值后每次请求
+        // 都对整张表做 `retain`（O(n²) CPU 放大并长期占锁）。硬顶仍逐请求检查。
+        if state.buckets.len() > LOCAL_BUCKET_CLEANUP_THRESHOLD
+            && state
+                .last_cleanup
+                .is_none_or(|t| now.duration_since(t) >= LOCAL_BUCKET_CLEANUP_MIN_INTERVAL)
+        {
+            let idle_threshold = Duration::from_secs(LOCAL_BUCKET_MAX_IDLE_SECS);
+            state
+                .buckets
+                .retain(|_, bucket| now.duration_since(bucket.last_refill) <= idle_threshold);
+            state.last_cleanup = Some(now);
         }
+        let buckets = &mut state.buckets;
         // b349：绝对硬顶——`trusted_proxies` 配置下限流身份取自 XFF（客户端可控），
         // 伪造 XFF 每请求一个新键 ⇒ local 档 HashMap 以请求速率线性增长
         //（惰性清理只回收 30 分钟未访问的桶，稳态规模 = 最近 30 分钟新键数，
@@ -174,8 +202,7 @@ impl RateLimiter {
         // 得逞——正常部署远达不到该量级。Redis 档键自带 TTL 不受此害，
         // 配额绕过面由部署语义收口（trusted_proxies 仅当反代重写 XFF 时可启用，
         // 见 config.toml.example 与 deploy/README.md §7）。
-        const ABSOLUTE_MAX_BUCKETS: usize = 100_000;
-        if buckets.len() >= ABSOLUTE_MAX_BUCKETS && !buckets.contains_key(key) {
+        if buckets.len() >= LOCAL_BUCKET_ABSOLUTE_MAX && !buckets.contains_key(key) {
             return (false, 60);
         }
 
@@ -210,8 +237,9 @@ impl RateLimiter {
     }
 
     // M-3：原 cleanup() 方法已删除（dead code）。
-    // 惰性清理已在 try_acquire 中实现：HashMap 大小超过 CLEANUP_THRESHOLD 时，
-    // 清理超过 MAX_IDLE_SECS 未访问的桶，无需外部调用 cleanup()。
+    // 惰性清理已在 try_acquire 中实现：HashMap 大小超过 LOCAL_BUCKET_CLEANUP_THRESHOLD
+    // 且距上次清理达到 LOCAL_BUCKET_CLEANUP_MIN_INTERVAL 时，清理超过
+    // LOCAL_BUCKET_MAX_IDLE_SECS 未访问的桶，无需外部调用 cleanup()。
 }
 
 /// 全局限流器单例
@@ -712,5 +740,64 @@ mod hard_cap_tests {
         // **存量桶**不受硬顶影响（老用户继续可用）
         let (allowed, _) = limiter.try_acquire_with_retry_after("cap:0", cfg);
         assert!(allowed, "既有桶必须保留可用（硬顶只拒新键）");
+    }
+
+    /// b705：超阈值后的惰性清理必须按最小间隔节流，而不是每次请求全量 `retain`。
+    /// 可证伪：删掉 `last_cleanup` 间隔判断后，清理间隔内的闲置桶会被立即回收，本用例必红。
+    #[test]
+    fn lazy_cleanup_is_throttled_instead_of_rescanning_every_request() {
+        let limiter = RateLimiter::new();
+        let cfg = RateLimitConfig {
+            capacity: 10,
+            refill_per_second: 1.0,
+        };
+        // 建到阈值 + 2 个桶：第 10002 次请求进来前 len 已越过阈值，触发首次清理并记录时间
+        for i in 0..=(LOCAL_BUCKET_CLEANUP_THRESHOLD as u32 + 1) {
+            let key = format!("cleanup:{i}");
+            let (allowed, _) = limiter.try_acquire_with_retry_after(&key, cfg);
+            assert!(allowed, "常规量级新键必须放行");
+        }
+        {
+            let mut state = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                state.last_cleanup.is_some(),
+                "首次越过阈值必须执行一次清理并记录时间"
+            );
+            state.buckets.insert(
+                "cleanup:stale".to_string(),
+                TokenBucket {
+                    tokens: 1.0,
+                    last_refill: Instant::now()
+                        - Duration::from_secs(LOCAL_BUCKET_MAX_IDLE_SECS + 60),
+                },
+            );
+        }
+
+        // 间隔内继续建桶：不得再次全量扫描（闲置桶应仍留在表里）
+        let (allowed, _) = limiter.try_acquire_with_retry_after("cleanup:within-interval", cfg);
+        assert!(allowed);
+        {
+            let state = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                state.buckets.contains_key("cleanup:stale"),
+                "最小清理间隔内不得每次请求全量扫描并回收闲置桶"
+            );
+        }
+
+        // 模拟间隔已到：下一次请求触发清理，闲置桶被回收且时间戳刷新
+        {
+            let mut state = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_cleanup =
+                Some(Instant::now() - LOCAL_BUCKET_CLEANUP_MIN_INTERVAL - Duration::from_secs(1));
+        }
+        let (allowed, _) = limiter.try_acquire_with_retry_after("cleanup:after-interval", cfg);
+        assert!(allowed);
+        {
+            let state = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !state.buckets.contains_key("cleanup:stale"),
+                "距上次清理超过最小间隔后必须回收闲置桶"
+            );
+        }
     }
 }

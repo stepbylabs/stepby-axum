@@ -2064,9 +2064,9 @@ mod tests {
     use super::*;
     use crate::observability::trace::TraceSpanRecord;
     use std::collections::HashMap;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn sample_trace(status: u16) -> TraceRecord {
         TraceRecord {
@@ -2351,6 +2351,11 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
     }
 
     /// 极简本地 HTTP Collector：记录收到的请求，按脚本返回 200 或 302。
+    ///
+    /// 监听/读取/写回全部走 Tokio 异步 I/O，并对单条连接读取设 5s 上限：
+    /// 旧实现把 `std::net::TcpStream::read` 阻塞读放进 `tokio::spawn` 任务里，
+    /// 一旦客户端未把请求发全就会占死运行时工作线程，测试随之永久挂起（b705 CI 实证）；
+    /// 同时用 50ms accept 轮询保证 `stop` 置位后任务能确定性退出。
     fn spawn_capture_server(
         redirect_once: bool,
     ) -> (
@@ -2369,86 +2374,110 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         let captured_clone = captured.clone();
         let stop_clone = stop.clone();
         let handle = tokio::spawn(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(listener).expect("tokio http capture listener");
             loop {
                 if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let captured_inner = captured_clone.clone();
-                        let _ = stream.set_nonblocking(false);
-                        let mut buf = Vec::new();
-                        let mut tmp = [0u8; 4096];
-                        let mut header_end = None;
-                        let mut content_length = 0usize;
-                        loop {
-                            match stream.read(&mut tmp) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&tmp[..n]);
-                                    if header_end.is_none()
-                                        && let Some(pos) =
-                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
-                                    {
-                                        header_end = Some(pos + 4);
-                                        let head = String::from_utf8_lossy(&buf[..pos]);
-                                        for line in head.lines() {
-                                            if let Some((k, v)) = line.split_once(':')
-                                                && k.eq_ignore_ascii_case("content-length")
-                                            {
-                                                content_length = v.trim().parse().unwrap_or(0);
-                                            }
-                                        }
-                                    }
-                                    if let Some(end) = header_end
-                                        && buf.len() >= end + content_length
-                                    {
-                                        break;
-                                    }
+                let accepted =
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+                let Ok(Ok((mut stream, _))) = accepted else {
+                    continue;
+                };
+                handle_capture_connection(&mut stream, captured_clone.clone(), redirect_once).await;
+            }
+        });
+        (addr, captured, stop, handle)
+    }
+
+    /// 读取一条 HTTP 请求、登记捕获结果并写回脚本化响应；读取/写回均有界，
+    /// 对端半开或未发全请求时最多阻塞 5s 后放弃该连接，不拖垮整个测试运行时。
+    async fn handle_capture_connection(
+        stream: &mut tokio::net::TcpStream,
+        captured: Arc<Mutex<Vec<Captured>>>,
+        redirect_once: bool,
+    ) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        let read_done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = v.trim().parse().unwrap_or(0);
                                 }
-                                Err(_) => break,
                             }
                         }
-                        let Some(end) = header_end else {
-                            continue;
-                        };
-                        let head = String::from_utf8_lossy(&buf[..end - 4]).to_string();
-                        let mut lines = head.lines();
-                        let request_line = lines.next().unwrap_or_default();
-                        let path = request_line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or_default()
-                            .to_string();
-                        let mut headers = HashMap::new();
-                        for line in lines {
-                            if let Some((k, v)) = line.split_once(':') {
-                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-                            }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_length
+                        {
+                            break;
                         }
-                        let body = String::from_utf8_lossy(&buf[end..]).to_string();
-                        let is_redirect_target = path == "/v1/traces" && redirect_once;
-                        captured_inner.lock().unwrap().push(Captured {
-                            path: path.clone(),
-                            headers,
-                            body,
-                        });
-                        let response = if is_redirect_target {
-                            "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        } else {
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-                        };
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     Err(_) => break,
                 }
             }
+        })
+        .await;
+        if read_done.is_err() {
+            return;
+        }
+        let Some(end) = header_end else {
+            return;
+        };
+        let head = String::from_utf8_lossy(&buf[..end - 4]).to_string();
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or_default();
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let body = String::from_utf8_lossy(&buf[end..]).to_string();
+        let is_redirect_target = path == "/v1/traces" && redirect_once;
+        captured.lock().unwrap().push(Captured {
+            path: path.clone(),
+            headers,
+            body,
         });
-        (addr, captured, stop, handle)
+        let response = if is_redirect_target {
+            "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+    }
+
+    /// 有界等待捕获服务器退出：辅助线程/任务异常时让用例在 5s 内失败，
+    /// 而不是把整个 CI job 拖到 40 分钟超时被取消。
+    async fn stop_capture_server(server: JoinHandle<()>) {
+        let joined = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("capture server 未在 5s 内停止（测试辅助服务器阻塞）");
+        joined.expect("capture server 任务异常退出");
     }
 
     fn test_worker_config(
@@ -2539,7 +2568,7 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(3), worker).await;
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = server.await;
+        stop_capture_server(server).await;
 
         let requests = captured.lock().unwrap().clone();
         let find = |path: &str| {
@@ -2592,36 +2621,51 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversized_2xx_response_body_is_counted_as_failure() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized server");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized server");
         let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+        let server = tokio::spawn(async move {
+            let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accepted else {
+                return;
+            };
             let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
             let payload = vec![b'x'; MAX_OTLP_RESPONSE_BODY + 1024];
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 payload.len()
             );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&payload);
-            let _ = stream.flush();
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            })
+            .await;
         });
         let registry = Arc::new(MetricsRegistry::default());
         let cfg = test_worker_config(addr, registry.clone(), Duration::from_secs(5));
         let mut health = SignalHealth::new();
         let payload = build_traces_payload(&[sample_trace(200)], "svc", 1);
-        let ok = post_signal(
-            &cfg,
-            "traces",
-            "v1/traces",
-            &cfg.headers.traces,
-            &payload,
-            &mut health,
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_signal(
+                &cfg,
+                "traces",
+                "v1/traces",
+                &cfg.headers.traces,
+                &payload,
+                &mut health,
+            ),
         )
-        .await;
+        .await
+        .expect("oversized 响应场景 post_signal 超时");
         assert!(!ok, "oversized 2xx response must fail");
-        let _ = server.join();
+        let joined = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("oversized 测试服务器未在 5s 内退出");
+        joined.expect("oversized 测试服务器任务异常退出");
         let prom = registry.render_prometheus();
         assert!(
             prom.contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"error\"} 1"),
@@ -2640,15 +2684,19 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
             crate::observability::metrics::RECENT_EVENT_OTLP_ERROR,
             Duration::from_secs(300),
         );
-        let ok = post_signal(
-            &cfg,
-            "traces",
-            "v1/traces",
-            &cfg.headers.traces,
-            &payload,
-            &mut health,
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_signal(
+                &cfg,
+                "traces",
+                "v1/traces",
+                &cfg.headers.traces,
+                &payload,
+                &mut health,
+            ),
         )
-        .await;
+        .await
+        .expect("OTLP post_signal 超时（客户端或本地捕获服务器阻塞）");
         assert!(!ok, "302 must be treated as failure");
         tokio::time::sleep(Duration::from_millis(50)).await;
         let requests = captured.lock().unwrap().clone();
@@ -2659,7 +2707,7 @@ stepby_http_request_duration_seconds_count{path=\"/health\"} 4\n";
         );
         assert_eq!(requests[0].path, "/v1/traces");
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = server.await;
+        stop_capture_server(server).await;
         let prom = registry.render_prometheus();
         assert!(prom.contains("stepby_otlp_exports_total{signal=\"traces\",outcome=\"error\"} 1"));
         let err_after = registry.count_recent_event(
