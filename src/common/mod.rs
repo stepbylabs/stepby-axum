@@ -9,6 +9,8 @@ pub mod atomic_write;
 pub mod audit_snapshot;
 pub mod audit_tables;
 pub mod background;
+// 有界扫描与截断判定的单一事实源（b710）：`len > cap` 才算截断 + 需过滤视必须全量扫描
+pub mod capped_scan;
 // 服务器对服务器 Bearer 凭据校验（SCIM / Alertmanager receiver 共用；b662）
 pub mod bearer_auth;
 // 异步任务取消的进程内加速通知（b640）：权威事实源仍是 sys_task 状态机，

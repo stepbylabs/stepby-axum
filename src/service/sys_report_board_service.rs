@@ -727,13 +727,28 @@ impl SysReportBoardService {
     /// Redis SCAN online:*；租户操作者解析 OnlineSession 仅计本租户，
     /// 旧会话按 sys_user.tenant_id 回查兜底；Redis 故障降级为 0）
     async fn src_online_count(&self, tenant: Option<i64>) -> Vec<SourcePoint> {
-        let keys = match self.store.scan("online:*", Some(5000)).await {
-            Ok(k) => k,
+        // b710：租户视角全量扫描（先截断再按租户过滤会少算本租户在线数）；
+        // 平台视角保留有界扫描并在真实溢出（len > cap）时 WARN，与 dashboard 同源。
+        let scanned = match crate::common::capped_scan::scan_online_keys(
+            self.store.as_ref(),
+            tenant.is_some(),
+        )
+        .await
+        {
+            Ok(s) => s,
             Err(e) => {
                 tracing::warn!("Redis SCAN online:* 失败，看板在线数降级为 0: {}", e);
                 return Vec::new();
             }
         };
+        if scanned.truncated {
+            tracing::warn!(
+                scanned = scanned.keys.len(),
+                cap = crate::common::capped_scan::ONLINE_SCAN_CAP,
+                "看板在线数达到扫描上限：本格显示的是下限而非真实在线数"
+            );
+        }
+        let keys = scanned.keys;
         let Some(operator_tid) = tenant else {
             let (_, zh, en) = SOURCES
                 .iter()

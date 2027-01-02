@@ -41,12 +41,8 @@ use crate::utils::crypto::OnlineSession;
 /// 批量强退的并发上限（单次请求内并行吊销的 token 数）
 const BATCH_LOGOUT_CONCURRENCY: usize = 8;
 
-/// 在线列表 / 幽灵过滤 SCAN 的截断上限（b475 提常量，同 dashboard 的 ONLINE_SCAN_CAP 口径）。
-///
-/// `scan(Some(n))` 是截断版：达到上限即停，**不回传"是否被截断"**。超过本值时列表会
-/// 安静地停在 5000，与"真实就 5000 个会话"不可区分——命中即打 WARN 留痕（b474 先例），
-/// 让运维知道展示的是下限而非事实。
-const ONLINE_SCAN_CAP: usize = 5000;
+// b710：`ONLINE_SCAN_CAP` / 有界扫描与截断判定已收敛到 `common::capped_scan`
+// （单一事实源：`len > cap` 才截断，多取一条区分「恰好 cap」与「溢出」）。
 
 // ==================== DTO / Vo ====================
 
@@ -165,25 +161,38 @@ async fn list_sessions(
     query: &OnlineQueryDto,
     owner: Option<SessionOwner>,
 ) -> Result<TableDataInfo<SysUserOnline>, AppError> {
-    // 1. SCAN online:* 获取所有在线会话 key（截断版，上限 ONLINE_SCAN_CAP）
-    let keys = match state.store.scan("online:*", Some(ONLINE_SCAN_CAP)).await {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::warn!(
-                "共享态存储 SCAN online:* 失败，降级到 sys_logininfor 查询: {}",
-                e
-            );
-            return fallback_to_logininfor(state, query, operator_tid, owner.as_ref()).await;
-        }
-    };
-    // b475：触到截断上限必须留痕（同 dashboard b474 先例）——列表长度此时是下限而非事实
-    if keys.len() >= ONLINE_SCAN_CAP {
+    // b710：凡是还要按租户/属主/筛选收敛的视图（租户操作者、平台按 tenant_id 筛选、
+    // ip/userName 搜索、自助我的会话）必须全量扫描——原先先截断全局任意前 5000 个 key
+    // 再过滤，真实匹配落在截断外时页面显示空表/少算，且无任何日志能区分。
+    // 只有「平台全量无筛选展示」保留有界扫描，并以 scan_capped 的精确 truncated
+    // （len > cap）留痕；恰好 5000 条不再误报截断。
+    let require_exact = operator_tid != 0
+        || owner.is_some()
+        || query.tenant_id.is_some()
+        || query.ipaddr.is_some()
+        || query.user_name.is_some();
+    // 1. SCAN online:* 获取在线会话 key
+    let scanned =
+        match crate::common::capped_scan::scan_online_keys(state.store.as_ref(), require_exact)
+            .await
+        {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!(
+                    "共享态存储 SCAN online:* 失败，降级到 sys_logininfor 查询: {}",
+                    e
+                );
+                return fallback_to_logininfor(state, query, operator_tid, owner.as_ref()).await;
+            }
+        };
+    if scanned.truncated {
         tracing::warn!(
-            scanned = keys.len(),
-            cap = ONLINE_SCAN_CAP,
+            scanned = scanned.keys.len(),
+            cap = crate::common::capped_scan::ONLINE_SCAN_CAP,
             "在线会话 SCAN 达到截断上限：列表是下限而非真实在线数"
         );
     }
+    let keys = scanned.keys;
 
     if keys.is_empty() {
         return Ok(TableDataInfo::new(0, Vec::new()));
@@ -229,12 +238,26 @@ async fn list_sessions(
     // b475：SCAN 失败与"真无指针"不可再混同——unwrap_or_default 会把存储故障折成空集，
     // 虽然此处过滤失败只是降级（保留全部会话）而非清空列表，但故障必须 WARN 留痕，
     // 与 b474 dashboard 先例同口径（"把取不到说成没有"族）。
-    let session_ptr_keys = match state
-        .store
-        .scan("user_sessions:*", Some(ONLINE_SCAN_CAP))
-        .await
-    {
-        Ok(k) => k,
+    // b710：指针集被截断时同样必须**跳过过滤**——不完整的 latest_hashes 会把指针落在
+    // 截断外的真实会话当成幽灵删除（列表变短且用户无从发现）。需精确视图（租户/属主/
+    // 筛选）全量扫描指针，平台无筛选视图有界扫描并在溢出时跳过过滤、保留全部会话。
+    let pointer_scan = crate::common::capped_scan::scan_pattern(
+        state.store.as_ref(),
+        "user_sessions:*",
+        require_exact,
+    )
+    .await;
+    let pointer_truncated = matches!(&pointer_scan, Ok(s) if s.truncated);
+    let session_ptr_keys = match pointer_scan {
+        Ok(s) if !s.truncated => s.keys,
+        Ok(s) => {
+            tracing::warn!(
+                scanned = s.keys.len(),
+                cap = crate::common::capped_scan::ONLINE_SCAN_CAP,
+                "SCAN user_sessions:* 达到截断上限，跳过幽灵会话过滤（保留全部会话行，避免截断指针误删真实会话）"
+            );
+            Vec::new()
+        }
         Err(e) => {
             tracing::warn!(
                 "SCAN user_sessions:* 失败，跳过幽灵会话过滤（保留全部会话行）: {}",
@@ -243,19 +266,20 @@ async fn list_sessions(
             Vec::new()
         }
     };
-    let latest_hashes: std::collections::HashSet<String> = if session_ptr_keys.is_empty() {
-        std::collections::HashSet::new()
-    } else {
-        match state.store.get_many(&session_ptr_keys).await {
-            Ok(vals) => vals.into_iter().flatten().collect(),
-            Err(e) => {
-                // 指针读取失败 ⇒ 不过滤（保持旧行为），WARN 留痕——
-                // 展示侧兜底不因辅助读取失败而清空整个列表
-                tracing::warn!("读取 user_sessions 指针失败，跳过幽灵会话过滤: {}", e);
-                std::collections::HashSet::new()
+    let latest_hashes: std::collections::HashSet<String> =
+        if pointer_truncated || session_ptr_keys.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            match state.store.get_many(&session_ptr_keys).await {
+                Ok(vals) => vals.into_iter().flatten().collect(),
+                Err(e) => {
+                    // 指针读取失败 ⇒ 不过滤（保持旧行为），WARN 留痕——
+                    // 展示侧兜底不因辅助读取失败而清空整个列表
+                    tracing::warn!("读取 user_sessions 指针失败，跳过幽灵会话过滤: {}", e);
+                    std::collections::HashSet::new()
+                }
             }
-        }
-    };
+        };
     if !latest_hashes.is_empty() {
         sessions.retain(|(hash, _)| latest_hashes.contains(hash));
     }

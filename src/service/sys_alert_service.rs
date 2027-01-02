@@ -1338,8 +1338,10 @@ impl SysAlertService {
                 Ok(count as f64)
             }
             AlertMetric::OnlineUsers => {
-                // 复用在线会话统计口径（monitor_online_handler 同款 SCAN 上限 5000）
-                let keys = self.store.scan("online:*", Some(5000)).await.map_err(|e| {
+                // b710：告警阈值必须基于精确在线数——原先 `Some(5000)` 截断后静默停在
+                // 5000，阈值 > 5000 的规则永远不触发。告警是安全语义，不能接受有界下限：
+                // 走全量扫描（scan(None) 语义，同租户踢线）。
+                let keys = self.store.scan("online:*", None).await.map_err(|e| {
                     tracing::error!("online_users 指标采集失败（scan online:*）: {e}");
                     ServiceError::internal(&crate::tr!("error.alert.metric_fetch_failed"))
                 })?;

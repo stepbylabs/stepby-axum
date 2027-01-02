@@ -542,26 +542,24 @@ async fn count_online_sessions(state: &Arc<AppState>, tenant_scope: Option<i64>)
     use crate::utils::crypto::OnlineSession;
 
     let store = state.store.clone();
-    // 截断版扫描（保持原 scan_keys 上限 5000 与截断语义——仅读展示，S3 允许截断）
-    //
-    // b474：**触到扫描上限必须留痕**。`scan` 只返回前 N 个 key，不回传"是否被截断"；
-    // 超过 5000 时 `keys.len()` 会安静地停在 5000，与"真实就是 5000 人在线"不可区分
-    // （同文件 538-540 的注释刚批评过"把取不到说成 0"这一族）。用 `ONLINE_SCAN_CAP`
-    // 命中即打 WARN，让运维知道这一格是下限而非事实。
-    const ONLINE_SCAN_CAP: usize = 5000;
-    let keys = resolve_read(
+    // b710：平台全量展示保留有界扫描（S3 允许下限）；但租户视角必须先按租户收敛再计数，
+    // 截断后的任意前 5000 个 key 上过滤会把本租户真实会话丢掉 ⇒ 租户视角全量扫描。
+    // 截断判定改走 `scan_online_keys`（多取一条：`len > cap` 才是真截断），
+    // 修复 `len >= CAP` 把「恰好 5000 人」误报成下限的边界问题。
+    let scanned = resolve_read(
         Item::OnlineScan,
-        store.scan("online:*", Some(ONLINE_SCAN_CAP)).await,
+        crate::common::capped_scan::scan_online_keys(store.as_ref(), tenant_scope.is_some()).await,
     )?;
-    if keys.is_empty() {
-        return Some(0);
-    }
-    if keys.len() >= ONLINE_SCAN_CAP {
+    if scanned.truncated {
         tracing::warn!(
-            scanned = keys.len(),
-            cap = ONLINE_SCAN_CAP,
+            scanned = scanned.keys.len(),
+            cap = crate::common::capped_scan::ONLINE_SCAN_CAP,
             "在线会话数达到扫描上限：本格显示的是下限而非真实在线数"
         );
+    }
+    let keys = scanned.keys;
+    if keys.is_empty() {
+        return Some(0);
     }
     let Some(operator_tid) = tenant_scope else {
         return Some(keys.len() as i64);

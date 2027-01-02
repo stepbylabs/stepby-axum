@@ -1004,14 +1004,20 @@ impl SysTenantService {
         if let Some(code) = q.tenant_code.as_deref().filter(|s| !s.is_empty()) {
             query = query.filter(TenantColumn::TenantCode.eq(code));
         }
-        let tenants = query
+        // b710：多取一条精确判定截断——原先 `limit(MAX)` + `len >= MAX` 把「恰好 50000 条」
+        // 误报为截断（b708 同类边界族）；改成 MAX + 1 后只有真溢出才告警并裁回 MAX。
+        let mut tenants = query
             .order_by_asc(TenantColumn::TenantId)
-            .limit(crate::common::page::EXPORT_MAX_ROWS)
+            .limit(crate::common::page::EXPORT_MAX_ROWS.saturating_add(1))
             .all(self.db())
             .await?;
         // 命中上限时留一条可归因的日志：这是"数据比预期多"的唯一信号
         // （响应体里没有 total，前端看不出被截断；不打日志就永远没人会知道）。
-        if tenants.len() as u64 >= crate::common::page::EXPORT_MAX_ROWS {
+        let truncated = crate::common::capped_scan::truncate_to_cap(
+            &mut tenants,
+            crate::common::page::EXPORT_MAX_ROWS as usize,
+        );
+        if truncated {
             tracing::warn!(
                 rows = tenants.len(),
                 limit = crate::common::page::EXPORT_MAX_ROWS,
