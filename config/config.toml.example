@@ -1145,8 +1145,13 @@ max_message_bytes = 8192         # 单条 syslog 报文最大字节数（1024..=
 # ── AI 助手（NL2SQL Copilot）──────────────────────────────
 # 三层开关的平台层：enabled=false（默认）时 /ai/* 一律 403。
 # 租户层 = 能力位 ai.copilot（租户套餐 features JSON）；角色层 = ai:chat 授权。
-# api_key 生产环境建议 AI_API_KEY 环境变量注入；provider 为 OpenAI 兼容协议
-# （OpenAI / DeepSeek / 通义千问 / Ollama(/v1) / vLLM 均可）。
+# api_key 生产环境建议 AI_API_KEY 环境变量注入；provider 为受控枚举：
+# - openai / custom：OpenAI 兼容协议（/chat/completions；OpenAI / DeepSeek / 通义千问 /
+#   Ollama(/v1) / vLLM 均可，custom 用于自建兼容端点）
+# - anthropic：Anthropic 原生 Messages API（/messages，x-api-key + anthropic-version 鉴权；
+#   官方 base_url 为 https://api.anthropic.com/v1）
+# - gemini：Google Gemini 原生 generateContent API（/models/{model}:generateContent，
+#   x-goog-api-key 鉴权；官方 base_url 为 https://generativelanguage.googleapis.com/v1beta）
 [ai]
 # ⚠ §5.35：本段为出厂缺省；应用启动后 sys.ai.* 热键（管理页可改，热生效）存在即覆盖本段——
 # 基础六键（enabled/provider/base_url/api_key/model/allowed_tables）+ R6-Q 配额四键

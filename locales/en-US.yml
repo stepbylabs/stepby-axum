@@ -8,6 +8,7 @@ error:
     capability_off: AI assistant capability is not enabled for this tenant
     busy: AI inference is at capacity (too many concurrent questions). Please retry shortly
     config_missing: base_url and api_key are required
+    provider_unsupported: "Unsupported AI provider: %{provider} (supported: openai, custom, anthropic, gemini)"
     allowed_table_invalid: "Invalid allowlisted table name: %{name} (letters, digits and underscores only; must not start with a digit)"
     quota_user_requests: "Daily AI request limit reached for your account (%{limit} requests). Retry in %{retry_after}s or tomorrow"
     quota_tenant_requests: "Daily AI request limit reached for this tenant (%{limit} requests). Retry in %{retry_after}s or tomorrow"

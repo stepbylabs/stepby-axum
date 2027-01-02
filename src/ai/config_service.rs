@@ -20,6 +20,7 @@ use std::sync::Arc;
 use ts_rs::TS;
 use utoipa::ToSchema;
 
+use crate::ai::provider::{self, AiProviderKind};
 use crate::common::ServiceError;
 use crate::common::i18n::pick_owned;
 use crate::config::settings::AiConfig;
@@ -80,6 +81,8 @@ pub struct AiConfigMaskedVo {
 pub struct AiConfigUpdateDto {
     #[garde(skip)]
     pub enabled: bool,
+    /// LLM 提供方受控枚举：`openai` / `custom`（OpenAI 兼容协议）、`anthropic`（Messages API）、
+    /// `gemini`（generateContent API）；大小写/首尾空白规范化，未知值 400 拒绝
     #[garde(length(chars, min = 1, max = 64))]
     pub provider: String,
     #[garde(length(chars, max = 300))]
@@ -118,6 +121,24 @@ pub struct AiConfigUpdateDto {
     #[garde(skip)]
     #[serde(default)]
     pub dict_mappings: Option<String>,
+}
+
+/// R6-P：provider 枚举校验（写库 / 测试连接 / 健康探活共用同一判据）。
+/// 返回 `(协议族, 写回配置的标准值)`；未知值 400 并点名当前值。
+fn validated_provider(provider: &str) -> Result<(AiProviderKind, &'static str), ServiceError> {
+    let normalized = provider::normalize_provider(provider).ok_or_else(|| {
+        ServiceError::bad_request(&crate::tr!(
+            "error.ai.provider_unsupported",
+            provider = provider.trim()
+        ))
+    })?;
+    let kind = AiProviderKind::parse(normalized).ok_or_else(|| {
+        ServiceError::bad_request(&crate::tr!(
+            "error.ai.provider_unsupported",
+            provider = provider.trim()
+        ))
+    })?;
+    Ok((kind, normalized))
 }
 
 impl AiConfigService {
@@ -325,6 +346,9 @@ impl AiConfigService {
 
     /// 管理页更新：SSRF 校验 base_url + api_key seal + 六键写入 + 缓存失效
     pub async fn update(&self, dto: &AiConfigUpdateDto) -> Result<(), ServiceError> {
+        // R6-P：provider 是受控枚举（openai/custom/anthropic/gemini）。未知取值在写库前
+        // 400 拒绝（fail-closed：静默按 OpenAI 兼容协议发请求会把流量发到错误端点/鉴权头）。
+        let provider_value = validated_provider(&dto.provider)?.1;
         // base_url 非空 → SSRF 校验（防 DNS rebinding/私网穿透；对齐既有出站防护）
         if !dto.base_url.trim().is_empty() {
             let url = crate::common::ssrf::validate_url(dto.base_url.trim()).map_err(|e| {
@@ -403,7 +427,7 @@ impl AiConfigService {
                 KEY_ENABLED,
                 if dto.enabled { "true" } else { "false" }.to_string(),
             ),
-            (KEY_PROVIDER, dto.provider.trim().to_string()),
+            (KEY_PROVIDER, provider_value.to_string()),
             (KEY_BASE_URL, dto.base_url.trim().to_string()),
         ];
         if let Some(k) = dto.api_key.as_deref()
@@ -487,7 +511,13 @@ impl AiConfigService {
     /// 连通性测试：最小 completions 请求（独立 10s 超时，不消耗业务超时预算）
     pub async fn test_connectivity(&self) -> Result<String, ServiceError> {
         let effective = self.get_effective().await?;
-        Self::probe(&effective.base_url, &effective.api_key, &effective.model).await
+        Self::probe(
+            &effective.provider,
+            &effective.base_url,
+            &effective.api_key,
+            &effective.model,
+        )
+        .await
     }
 
     /// **草稿**连通性测试（b341）：以屏上这份表单为准，空字段回落已存/出厂值后再探活。
@@ -497,8 +527,9 @@ impl AiConfigService {
     /// 结果，于是"测通了、保存后推理全挂"与"测失败了、但改的其实是对的"两种误导都无解
     /// （AGENTS 67(a)：屏上那句话必须有判据支撑）。
     ///
-    /// 叠加口径与 `update` 逐字一致：**空串/缺省 = 沿用原值**（api_key 尤其——掩码回显的
-    /// 输入框提交时是空的，把空串当真值就是"测试必然失败"的假信号）。
+    /// 叠加口径：`base_url` 留空、`api_key` 留空/缺省（掩码回显的输入框提交时是空的，
+    /// 把空串当真值就是"测试必然失败"的假信号），以及 `provider`/`model` 纯空白时沿用已存值；
+    /// 其余非空草稿字段覆盖已存值。`provider` 走受控枚举校验（未知值 400 拒绝）。
     /// SSRF 只判**草稿里填的** base_url（与 `update` 同一条件），不给已存配置新增拒绝理由。
     pub async fn test_connectivity_draft(
         &self,
@@ -522,6 +553,7 @@ impl AiConfigService {
                 })?;
         }
         let effective = self.get_effective().await?;
+        let provider = draft_or_stored(&effective.provider, &draft.provider);
         let base_url = draft_or_stored(&effective.base_url, &draft.base_url);
         let model = draft_or_stored(&effective.model, &draft.model);
         let api_key = draft
@@ -530,12 +562,19 @@ impl AiConfigService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(effective.api_key.as_str());
-        Self::probe(&base_url, api_key, &model).await
+        Self::probe(&provider, &base_url, api_key, &model).await
     }
 
-    /// 最小 completions 探活——已存配置与草稿两条入口共用（禁止两处各写一份请求构造）
-    async fn probe(base_url: &str, api_key: &str, model: &str) -> Result<String, ServiceError> {
-        if base_url.is_empty() || api_key.is_empty() {
+    /// 最小 completions 探活——已存配置与草稿两条入口共用（禁止两处各写一份请求构造）。
+    /// R6-P：请求按 provider 分派到各自真实协议（`provider::build_probe_request` 单点）。
+    async fn probe(
+        provider: &str,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<String, ServiceError> {
+        let (kind, _) = validated_provider(provider)?;
+        if base_url.trim().is_empty() || api_key.trim().is_empty() {
             return Err(ServiceError::bad_request(&crate::tr!(
                 "error.ai.config_missing"
             )));
@@ -547,20 +586,20 @@ impl AiConfigService {
             b.timeout(std::time::Duration::from_secs(10))
         })
         .map_err(|e| ServiceError::internal("client 构建失败").with_source(e))?;
-        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let request = provider::build_probe_request(kind, &client, base_url, api_key, model)
+            .map_err(|e| {
+                ServiceError::bad_request(&pick_owned(
+                    format!("连通测试配置无效: {e}"),
+                    format!("Invalid connectivity test configuration: {e}"),
+                ))
+            })?;
         // b74（AGENTS B.4）：管理端"测试连接"是**独立故障面**（显式动作、会产生 token 费用），
         // 与业务推理（component="ai"）、探针（component="probe:ai"）分开计数，
         // 否则"探针慢/推理拒签"会被这个低频动作平均掉。
         let mut outbound = crate::observability::metrics::OutboundGuard::start("ai_config_test");
         let started = std::time::Instant::now();
-        let resp = client
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&serde_json::json!({
-                "model": model,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 1
-            }))
+        let resp = request
+            .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
             .map_err(|e| {
@@ -593,8 +632,8 @@ impl AiConfigService {
     ///
     /// 与 [`Self::test_connectivity`] 的分工必须清楚：后者是管理端"保存并测试"的显式
     /// 动作，会发一次最小 completion（**产生 token 费用**），不能接进周期探针；本方法
-    /// 只 `GET {base_url}/models`（OpenAI 兼容端点的标准元数据接口，与本项目硬编码
-    /// `{base_url}/chat/completions` 的同一档位假设），2xx 即判可达。
+    /// 只 `GET {base_url}/models`（OpenAI 兼容 / Anthropic / Gemini 都提供模型元数据
+    /// 列表接口，鉴权头按 provider 分派），2xx 即判可达。
     ///
     /// 返回 `Ok(None)` = 依赖未启用/未配置 ⇒ 探针语义为 SKIPPED（可选依赖没配不是故障）。
     /// 失败信息只带状态码与耗时：供应商响应体可能含其内部信息，不进公开端点。
@@ -606,17 +645,28 @@ impl AiConfigService {
         {
             return Ok(None);
         }
-        let url = format!("{}/models", effective.base_url.trim_end_matches('/'));
+        let (kind, _) = validated_provider(&effective.provider)?;
         // b144：与 chat/completions 那一支同口径（内嵌根证书回落），label 单独成桶——
         // "列模型"与"测试连接"是两个动作，故障时运维需要知道是哪一条。
         let client = crate::common::outbound_client::build_with("ai_config_models", |b| {
             b.timeout(std::time::Duration::from_secs(10))
         })
         .map_err(|e| ServiceError::internal("client 构建失败").with_source(e))?;
+        let request = provider::build_reachability_request(
+            kind,
+            &client,
+            &effective.base_url,
+            &effective.api_key,
+        )
+        .map_err(|e| {
+            ServiceError::bad_request(&pick_owned(
+                format!("AI provider 配置无效: {e}"),
+                format!("Invalid AI provider configuration: {e}"),
+            ))
+        })?;
         let started = std::time::Instant::now();
-        let resp = client
-            .get(&url)
-            .bearer_auth(&effective.api_key)
+        let resp = request
+            .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
             .map_err(|e| {
@@ -808,5 +858,300 @@ mod tests {
         assert_eq!(draft_or_stored("gpt-4o-mini", "   "), "gpt-4o-mini");
         // 已存为空 + 草稿为空 ⇒ 仍为空（上层 probe 会报 config_missing，不在这里伪造缺省）
         assert_eq!(draft_or_stored("", ""), "");
+    }
+
+    // ==================== b703（R6-P）provider 校验 / 探活 / 健康探测 ====================
+
+    async fn migrated_db() -> Arc<sea_orm::DatabaseConnection> {
+        let db = Arc::new(
+            Database::connect("sqlite::memory:")
+                .await
+                .expect("sqlite memory"),
+        );
+        migration::Migrator::up(db.as_ref(), None)
+            .await
+            .expect("migrator up");
+        db
+    }
+
+    fn service_with_startup(
+        db: Arc<sea_orm::DatabaseConnection>,
+        startup: AiConfig,
+    ) -> AiConfigService {
+        let store: Arc<dyn SharedStore> = Arc::new(LocalStore::new((*db).clone()));
+        let config_service = SysConfigService::new((*db).clone(), store);
+        AiConfigService::new(db, config_service, startup, "test-enc-key".into())
+    }
+
+    #[tokio::test]
+    async fn update_rejects_unknown_provider_without_writing() {
+        let db = migrated_db().await;
+        let svc = service_with_startup(db, AiConfig::default());
+
+        let mut native = base_update_dto();
+        native.provider = " Anthropic ".into();
+        svc.update(&native).await.expect("受控枚举值应可保存");
+        assert_eq!(
+            svc.masked().await.expect("回显").provider,
+            "anthropic",
+            "provider 应按受控枚举规范化写回"
+        );
+
+        let mut bad = base_update_dto();
+        bad.provider = "deepseek".into();
+        bad.model = "should-not-write".into();
+        let err = svc
+            .update(&bad)
+            .await
+            .expect_err("未知 provider 必须 400 拒绝");
+        assert_eq!(err.code, 400);
+        assert!(
+            !err.message.contains("error.ai."),
+            "拒绝文案不得是裸 i18n key: {}",
+            err.message
+        );
+        let masked = svc.masked().await.expect("回显");
+        assert_eq!(masked.provider, "anthropic", "拒绝后 provider 不得被改");
+        assert_ne!(masked.model, "should-not-write", "拒绝后不得写入任何键");
+    }
+
+    #[tokio::test]
+    async fn probe_dispatches_each_provider_to_its_native_protocol() {
+        use axum::http::HeaderMap;
+        use axum::response::Json;
+        use axum::routing::post;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer key")
+                        );
+                        assert_eq!(body["max_tokens"], 1);
+                        Json(serde_json::json!({"choices": []}))
+                    },
+                ),
+            )
+            .route(
+                "/v1/messages",
+                post(
+                    |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                            Some("key")
+                        );
+                        assert_eq!(
+                            headers
+                                .get("anthropic-version")
+                                .and_then(|v| v.to_str().ok()),
+                            Some("2023-06-01")
+                        );
+                        assert_eq!(body["max_tokens"], 1);
+                        assert_eq!(body["model"], "claude-test");
+                        Json(serde_json::json!({"content": [{"type": "text", "text": "ok"}]}))
+                    },
+                ),
+            )
+            .route(
+                "/v1beta/models/gemini-test:generateContent",
+                post(
+                    |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                            Some("gem-key")
+                        );
+                        assert_eq!(body["generationConfig"]["maxOutputTokens"], 1);
+                        Json(serde_json::json!({"candidates": []}))
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let msg = AiConfigService::probe("openai", &format!("{base}/v1"), "key", "gpt-test")
+            .await
+            .expect("OpenAI 兼容探活");
+        assert!(
+            msg.contains("连通正常") && msg.contains("gpt-test"),
+            "{msg}"
+        );
+        let msg = AiConfigService::probe("anthropic", &format!("{base}/v1"), "key", "claude-test")
+            .await
+            .expect("Anthropic 原生探活");
+        assert!(
+            msg.contains("连通正常") && msg.contains("claude-test"),
+            "{msg}"
+        );
+        let msg = AiConfigService::probe(
+            "gemini",
+            &format!("{base}/v1beta"),
+            "gem-key",
+            "gemini-test",
+        )
+        .await
+        .expect("Gemini 原生探活");
+        assert!(
+            msg.contains("连通正常") && msg.contains("gemini-test"),
+            "{msg}"
+        );
+
+        let err = AiConfigService::probe("unknown", &format!("{base}/v1"), "key", "m")
+            .await
+            .expect_err("未知 provider 探活必须拒绝");
+        assert_eq!(err.code, 400);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn draft_connectivity_uses_draft_provider_with_stored_endpoint() {
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                    Some("stored-key")
+                );
+                axum::Json(serde_json::json!({"content": [{"type": "text", "text": "ok"}]}))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let db = migrated_db().await;
+        let startup = AiConfig {
+            enabled: true,
+            provider: "openai".into(),
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            api_key: "stored-key".into(),
+            model: "stored-model".into(),
+            ..AiConfig::default()
+        };
+        let svc = service_with_startup(db, startup);
+
+        // 草稿只改 provider/model（base_url 留空 ⇒ 走已存端点，不触发草稿 SSRF 校验）
+        let mut draft = base_update_dto();
+        draft.provider = "anthropic".into();
+        draft.base_url = String::new();
+        draft.model = "claude-draft".into();
+        let msg = svc
+            .test_connectivity_draft(&draft)
+            .await
+            .expect("草稿 provider 必须生效并走 Anthropic 协议");
+        assert!(msg.contains("claude-draft"), "应使用草稿模型名: {msg}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reachability_probe_uses_provider_specific_auth_headers() {
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                        Some("anth-key")
+                    );
+                    assert_eq!(
+                        headers
+                            .get("anthropic-version")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("2023-06-01")
+                    );
+                    assert!(headers.get("authorization").is_none());
+                    axum::Json(serde_json::json!({"data": []}))
+                }),
+            )
+            .route(
+                "/v1beta/models",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                        Some("gem-key")
+                    );
+                    axum::Json(serde_json::json!({"models": []}))
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let db = migrated_db().await;
+        // 种子迁移写入 sys.ai.enabled=false（运行时键优先于启动配置），探活前显式热开启。
+        db.execute_unprepared(
+            "UPDATE sys_config SET config_value = 'true' WHERE config_key = 'sys.ai.enabled'",
+        )
+        .await
+        .expect("enable sys.ai.enabled");
+        // 种子同样写入 sys.ai.provider=openai（非空运行时键优先于启动配置），按用例切换。
+        db.execute_unprepared(
+            "UPDATE sys_config SET config_value = 'anthropic' WHERE config_key = 'sys.ai.provider'",
+        )
+        .await
+        .expect("set sys.ai.provider=anthropic");
+
+        let startup = AiConfig {
+            enabled: true,
+            provider: "anthropic".into(),
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            api_key: "anth-key".into(),
+            ..AiConfig::default()
+        };
+        let svc = service_with_startup(db, startup);
+        let detail = svc
+            .probe_reachability()
+            .await
+            .expect("Anthropic 探活")
+            .expect("启用且已配置应返回 Some");
+        assert!(detail.contains("连通正常"), "{detail}");
+
+        // 第二组用独立内存库避免复用上一实例的配置缓存；种子值同样按用例改写后再探活。
+        let db = migrated_db().await;
+        db.execute_unprepared(
+            "UPDATE sys_config SET config_value = 'true' WHERE config_key = 'sys.ai.enabled'",
+        )
+        .await
+        .expect("enable sys.ai.enabled");
+        db.execute_unprepared(
+            "UPDATE sys_config SET config_value = 'gemini' WHERE config_key = 'sys.ai.provider'",
+        )
+        .await
+        .expect("set sys.ai.provider=gemini");
+        let startup = AiConfig {
+            enabled: true,
+            provider: "gemini".into(),
+            base_url: format!("http://127.0.0.1:{}/v1beta", addr.port()),
+            api_key: "gem-key".into(),
+            ..AiConfig::default()
+        };
+        let svc = service_with_startup(db, startup);
+        let detail = svc
+            .probe_reachability()
+            .await
+            .expect("Gemini 探活")
+            .expect("启用且已配置应返回 Some");
+        assert!(detail.contains("连通正常"), "{detail}");
+        server.abort();
     }
 }

@@ -72,13 +72,13 @@ mod outbound_metrics_guard_lock {
             "probe_reachability",
             Disposition::Caller("src/handler/health_probes.rs", r#"record_outbound"#),
         ),
-        // 批八十九项 E1 登记的是两处构造（主路径 + `Client::new()` 兜底路径）；
-        // b144 把兜底路径删掉了——`Client::new()` 内部就是 `builder().build().expect(..)`，
-        // 它在**同一个失败场景**里自己 panic。现在 `new()` 只剩通道调用点一处，
-        // 重数因此回到 1（登记不跟着降 ⇒ 本锁的"登记但已不存在"一支会红，那是它该有的作用）。
+        // b144：裸 `Client::new()` 兜底在 b144 删除（它自己会 panic）。b703 / R6-P
+        // 起三个 provider（OpenAI 兼容 / Anthropic / Gemini）共用唯一客户端构造点
+        // `build_shared_client`，构造点登记随之从 `new` 收敛到这里；「结局」仍由同文件
+        // 内各 provider 的 `OutboundGuard::start("ai")` 记。
         (
             "src/ai/provider.rs",
-            "new",
+            "build_shared_client",
             Disposition::SameFile(r#"OutboundGuard::start("ai")"#),
         ),
         // 批八十一：出站客户端构造收进 common::outbound_client（系统信任库缺失时回落内嵌

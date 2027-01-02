@@ -6,9 +6,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use crate::ai::policy;
-use crate::ai::provider::{
-    AiProvider, CompletionChunk, CompletionResult, OpenAiCompatibleProvider,
-};
+use crate::ai::provider::{AiProvider, CompletionChunk, CompletionResult, build_provider};
 use crate::ai::semantic::{self, AiSemanticConfig};
 use crate::ai::sql_guard::{self, TablePolicy};
 use crate::ai::stream::{AiStreamSink, AiStreamStage};
@@ -271,8 +269,9 @@ impl AiService {
             .unwrap_or(&EMPTY)
     }
 
-    fn provider(&self) -> OpenAiCompatibleProvider {
-        OpenAiCompatibleProvider::new(
+    fn provider(&self) -> Result<Box<dyn AiProvider>> {
+        build_provider(
+            &self.config.provider,
             &self.config.base_url,
             &self.config.api_key,
             &self.config.model,
@@ -1089,17 +1088,12 @@ impl AiService {
         attempt: u8,
         sink: Option<&AiStreamSink>,
     ) -> Result<CompletionResult> {
+        let provider = self.provider()?;
         let Some(sink) = sink else {
-            return self
-                .provider()
-                .complete_detailed(system_prompt, user_prompt)
-                .await;
+            return provider.complete_detailed(system_prompt, user_prompt).await;
         };
         sink.note_attempt(attempt, system_prompt, user_prompt);
-        let mut stream = self
-            .provider()
-            .complete_stream(system_prompt, user_prompt)
-            .await?;
+        let mut stream = provider.complete_stream(system_prompt, user_prompt).await?;
         let mut text = String::new();
         let mut usage = None;
         while let Some(chunk) = stream.next().await {

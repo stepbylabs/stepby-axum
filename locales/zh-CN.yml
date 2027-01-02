@@ -8,6 +8,7 @@ error:
     capability_off: 当前租户未开通 AI 助手能力
     busy: AI 推理并发已满（同时提问人数过多），请稍后重试
     config_missing: 请先填写 base_url 与 api_key
+    provider_unsupported: "不支持的 AI provider：%{provider}（支持 openai、custom、anthropic、gemini）"
     allowed_table_invalid: "白名单表名不合法：%{name}（只允许字母、数字与下划线，且不能以数字开头）"
     quota_user_requests: "今日 AI 提问次数已达上限（%{limit} 次），请在 %{retry_after} 秒后或次日再试"
     quota_tenant_requests: "当前租户今日 AI 提问次数已达上限（%{limit} 次），请在 %{retry_after} 秒后或次日再试"
