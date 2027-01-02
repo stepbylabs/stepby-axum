@@ -51,17 +51,24 @@ fn normalized_exclude(filter: &FrontendErrorFilter) -> Vec<String> {
         .collect()
 }
 
-/// 把统一过滤条件应用到 SeaORM 查询（列表与来源分布共用）。
-fn apply_filters(
-    mut query: Select<SysFrontendError>,
-    filter: &FrontendErrorFilter,
-) -> Select<SysFrontendError> {
+/// 唯一的租户边界入口：列表、来源分布及后续新增读查询都必须经 `scoped_query` 构造。
+/// `tenant_scope`（租户操作者只能看本租户）先于 `tenant_filter`（显式筛选）叠加，二者相与只能收窄。
+fn scoped_query(filter: &FrontendErrorFilter) -> Select<SysFrontendError> {
+    let mut query = SysFrontendError::find();
     if let Some(t) = filter.tenant_scope {
         query = query.filter(Column::TenantId.eq(t));
     }
     if let Some(tid) = filter.tenant_filter {
         query = query.filter(Column::TenantId.eq(tid));
     }
+    apply_filters(query, filter)
+}
+
+/// 把统一过滤条件应用到已带租户边界的 SeaORM 查询（列表与来源分布共用）。
+fn apply_filters(
+    mut query: Select<SysFrontendError>,
+    filter: &FrontendErrorFilter,
+) -> Select<SysFrontendError> {
     if let Some(l) = filter
         .level
         .as_deref()
@@ -169,7 +176,7 @@ impl SysFrontendErrorRepository {
         filter: &FrontendErrorFilter,
         sort: Option<SortOrder<Column>>,
     ) -> Result<(Vec<Model>, u64), DbErr> {
-        let query = apply_filters(SysFrontendError::find(), filter);
+        let query = scoped_query(filter);
         let total = query.clone().count(self.base.db()).await?;
         // 动态排序（白名单已解析）或默认 id 倒序
         let rows = match sort {
@@ -319,7 +326,7 @@ impl SysFrontendErrorRepository {
         // 于是"最近 7 天趋势"旁边的"来源分布"实际统计的是建库以来所有错误——两个数字
         // 互相矛盾时，值班无法判断该信哪一个。
         // b707：与列表共用 `apply_filters`，租户筛选/级别/设备/错误名全部同口径。
-        let query = apply_filters(SysFrontendError::find(), filter)
+        let query = scoped_query(filter)
             .select_only()
             .column(Column::Source)
             .column_as(Expr::col(Column::Id).count(), "cnt");
