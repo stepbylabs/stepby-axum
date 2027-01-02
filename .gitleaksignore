@@ -12,3 +12,9 @@ src/jwt/claims.rs:449:generic-api-key
 # settings.rs:3112/3753 —— Default/测试配置占位（placeholder-strong-secret-*）
 src/config/settings.rs:3112:generic-api-key
 src/config/settings.rs:3753:generic-api-key
+# b709：历史提交 afa7587 中曾内嵌的测试常量（已在新提交改为 env/运行时随机生成；仅豁免旧历史行）
+# - verify_b709_e2b_external_channels.py:38 = 微信开放文档公开固定企微测试企业 secret（非企业凭据）
+# - verify_b709_r4_vault.py:36/37 = 本地隔离 R4 测试用错密钥/假 API key（非真实凭据）
+afa75876582e42d9be12d0c8f4cc6f8a0ab170b7:scripts/verify_b709_e2b_external_channels.py:generic-api-key:38
+afa75876582e42d9be12d0c8f4cc6f8a0ab170b7:scripts/verify_b709_r4_vault.py:generic-api-key:36
+afa75876582e42d9be12d0c8f4cc6f8a0ab170b7:scripts/verify_b709_r4_vault.py:generic-api-key:37

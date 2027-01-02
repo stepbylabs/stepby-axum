@@ -11,8 +11,9 @@
 - 企业 OIDC IdP：STEPBY_E2B_OIDC_ISSUER（可选 CLIENT_ID/CLIENT_SECRET 只做配置完整性记录）
 - 试点用户：STEPBY_E2B_PILOT_USERS（逗号分隔的 5–10 个账号/标识，仅核对规模，不登录用户）
 
-官方公开测试凭据：--wecom-official-test 使用微信开放文档固定测试企业 corpid/secret
-（企业微信小程序开发文档，仅用于 gettoken 连通验证；不能替代企业应用与消息发送验收）。
+官方公开测试凭据：--wecom-official-test 声明本次经 STEPBY_E2B_WECOM_CORP_ID/SECRET 传入的是
+微信开放文档（企业微信小程序开发文档 https://developers.weixin.qq.com/miniprogram/dev/devtools/qywx-dev.md）
+公开的固定测试企业 corpid/secret（仅用于 gettoken 连通验证；凭据不内嵌源码，不能替代企业应用与消息发送验收）。
 
 不输出任何 token/secret/webhook 明文；真实调用失败即 FAIL，缺凭据/缺动作标记 BLOCKED/SKIPPED。
 退出码：0 = 至少一项真实 OK 且无 FAIL；1 = 存在 FAIL；2 = 无真实 OK（全部阻塞/跳过）。
@@ -32,10 +33,6 @@ import urllib.request
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         _stream.reconfigure(encoding="utf-8", errors="replace")
-
-# 微信开放文档《企业微信小程序开发》固定测试企业账号（仅用于 code2session 调试等价 gettoken 连通验证）
-WECOM_OFFICIAL_TEST_CORP_ID = "ww17f8d10783494584"
-WECOM_OFFICIAL_TEST_SECRET = "i5t-rh8bXeNCgihcYPrG9ZPpWkivzPJ69sv570osk6I"
 
 probes = []
 
@@ -76,12 +73,9 @@ def check_wecom(args):
     corp_id = os.environ.get("STEPBY_E2B_WECOM_CORP_ID", "").strip()
     secret = os.environ.get("STEPBY_E2B_WECOM_CORP_SECRET", "").strip()
     agent_id = os.environ.get("STEPBY_E2B_WECOM_AGENT_ID", "").strip()
-    scope = "enterprise"
-    if not corp_id and not secret and args.wecom_official_test:
-        corp_id, secret = WECOM_OFFICIAL_TEST_CORP_ID, WECOM_OFFICIAL_TEST_SECRET
-        scope = "vendor_public_test_credential"
+    scope = "vendor_public_test_credential" if args.wecom_official_test else "enterprise"
     if not corp_id or not secret:
-        add("wecom_oauth_token", "BLOCKED", "缺少 STEPBY_E2B_WECOM_CORP_ID/STEPBY_E2B_WECOM_CORP_SECRET（可用 --wecom-official-test 做厂商公开测试连通）")
+        add("wecom_oauth_token", "BLOCKED", "缺少 STEPBY_E2B_WECOM_CORP_ID/STEPBY_E2B_WECOM_CORP_SECRET（公开测试凭据同样经 env 注入，源码不内嵌 secret）")
         return
     url = "https://qyapi.weixin.qq.com/cgi-bin/gettoken?" + urllib.parse.urlencode({"corpid": corp_id, "corpsecret": secret})
     try:

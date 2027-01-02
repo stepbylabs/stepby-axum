@@ -5,6 +5,7 @@
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -33,8 +34,14 @@ VAULT_ADDR = "https://127.0.0.1:18200"
 ROOT_TOKEN = "root-b709"
 ORIG_ENC_KEY = "stepby_local_dev_config_enc_key_0123456789abcdef"
 ORIG_BACKUP_KEY = "stepby_local_dev_backup_key_0123456789abcdef"
-WRONG_ENC_KEY = "b709_wrong_vault_key_0123456789abcdef_rotated"
-API_KEY_PLAINTEXT = "sk-b709-vault-roundtrip-0123456789abcdef"
+# 测试值运行时生成（或由调用方 env 注入），源码不内嵌高熵凭据字面量（避免 gitleaks 误报真实密钥）；
+# 前缀/长度保持与掩码断言一致（sk-b709 开头、足够长度以触发掩码保留首尾）。
+WRONG_ENC_KEY = os.environ.get("STEPBY_B709_R4_WRONG_ENC_KEY", "").strip() or (
+    "b709_wrong_vault_key_" + secrets.token_hex(10) + "_rotated"
+)
+API_KEY_PLAINTEXT = os.environ.get("STEPBY_B709_R4_API_KEY", "").strip() or (
+    "sk-b709-vault-roundtrip-" + secrets.token_hex(9)
+)
 
 results = []
 data_out = {}
