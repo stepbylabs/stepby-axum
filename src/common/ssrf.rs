@@ -654,7 +654,8 @@ mod tests {
     #[test]
     fn dns_lookup_is_timeout_bounded_and_single_exit() {
         let src = include_str!("ssrf.rs");
-        let prod = &src[..src.find("#[cfg(test)]").expect("测试模块边界必须存在")];
+        let prod = crate::common::prod_scan::cut_at_test_attr(src);
+        let prod = prod.as_ref();
         assert_eq!(
             prod.matches("tokio::net::lookup_host(").count(),
             1,
